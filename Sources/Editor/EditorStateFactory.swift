@@ -1,4 +1,5 @@
 import Cocoa
+import CoreText
 
 struct EditorState {
     let textView: EditorTextView
@@ -25,13 +26,25 @@ enum EditorStateFactory {
         scrollView.documentView = textView
 
         let gutter = createGutter()
-        let highlighter = createHighlighter(for: textView, settings: settings)
-        setupContent(textView: textView, highlighter: highlighter, tab: tab)
+        let highlighter = SyntaxHighlightCoordinator()
+        highlighter.font = settings.editorFont
+        highlighter.languageLocked = tab.languageLocked
+        highlighter.language = tab.language
+        textView.string = tab.content
+        highlighter.textView = textView
+        textView.delegate = highlighter
 
         applySpellChecking(textView: textView, language: tab.language, settings: settings)
         applyTheme(textView: textView, gutter: gutter, coordinator: highlighter)
-        highlighter.applyWrapIndent(to: textView, font: settings.editorFont)
-        highlighter.scheduleHighlightIfNeeded()
+        highlighter.rehighlight()
+        textView.layoutManager?.allowsNonContiguousLayout = true
+
+        let position = min(max(0, tab.cursorPosition), textView.textStorage?.length ?? 0)
+        if position > 0 {
+            let cursor = NSRange(location: position, length: 0)
+            textView.setSelectedRange(cursor)
+            textView.initialScrollRange = cursor
+        }
 
         return EditorState(
             textView: textView,
@@ -43,7 +56,7 @@ enum EditorStateFactory {
 
     @MainActor
     private static func createScrollView() -> NSScrollView {
-        let scrollView = NSScrollView()
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 500, height: 600))
         scrollView.drawsBackground = false
         scrollView.autohidesScrollers = true
         scrollView.hasVerticalScroller = true
@@ -53,14 +66,14 @@ enum EditorStateFactory {
 
     @MainActor
     private static func createTextView(settings: SettingsStore) -> EditorTextView {
-        let textView = EditorTextView(frame: .zero)
+        let textView = EditorTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 600))
         textView.isEditable = true
         textView.isRichText = false
         textView.usesFindBar = true
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.font = settings.editorFont
-        textView.drawsBackground = true
+        textView.drawsBackground = false
         textView.textContainerInset = NSSize(width: settings.showLineNumbers ? 4 : 12, height: 12)
         textView.minSize = NSSize(width: 0, height: 0)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -82,7 +95,8 @@ enum EditorStateFactory {
         textView.smartInsertDeleteEnabled = false
 
         textView.autoresizingMask = [.width, .height]
-        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(width: 500, height: CGFloat.greatestFiniteMagnitude)
+        textView.layoutManager?.allowsNonContiguousLayout = true
         return textView
     }
 
@@ -94,25 +108,6 @@ enum EditorStateFactory {
         return gutter
     }
 
-    @MainActor
-    private static func createHighlighter(for textView: EditorTextView, settings: SettingsStore) -> SyntaxHighlightCoordinator {
-        let highlighter = SyntaxHighlightCoordinator()
-        highlighter.textView = textView
-        highlighter.font = settings.editorFont
-        textView.delegate = highlighter
-        return highlighter
-    }
-
-    @MainActor
-    private static func setupContent(textView: EditorTextView, highlighter: SyntaxHighlightCoordinator, tab: TabData) {
-        textView.string = tab.content
-        highlighter.language = tab.language
-
-        let pos = min(tab.cursorPosition, (textView.string as NSString).length)
-        textView.setSelectedRange(NSRange(location: pos, length: 0))
-        textView.scrollRangeToVisible(NSRange(location: pos, length: 0))
-    }
-
     static func applySpellChecking(textView: EditorTextView, language: String?, settings: SettingsStore = .shared) {
         let enabled = settings.spellChecking && (language == nil || language == "plain" || language == "markdown")
         textView.isContinuousSpellCheckingEnabled = enabled
@@ -121,22 +116,22 @@ enum EditorStateFactory {
 
     static func applyTheme(textView: EditorTextView, gutter: LineNumberGutterView, coordinator: SyntaxHighlightCoordinator) {
         let settings = SettingsStore.shared
-        let bg = coordinator.themeBackgroundColor
         let isDark = coordinator.themeIsDark
 
-        textView.backgroundColor = bg
-        textView.drawsBackground = true
+        textView.drawsBackground = false
         textView.insertionPointColor = isDark ? .white : .black
 
-        gutter.bgColor = bg
-        gutter.lineColor = isDark
-            ? NSColor.white.withAlphaComponent(0.3)
-            : NSColor.black.withAlphaComponent(0.3)
-        gutter.lineFont = NSFont.monospacedSystemFont(
-            ofSize: settings.editorFont.pointSize * 0.85,
-            weight: .regular
-        )
-        gutter.textFont = settings.editorFont
+        gutter.bgColor = .clear
+        let baseGutter = coordinator.theme.foreground.blended(withFraction: 0.45, of: coordinator.themeBackgroundColor)
+            ?? coordinator.theme.foreground
+        gutter.lineColor = EditorTheme.contrasting(baseGutter, against: coordinator.themeBackgroundColor)
+        let font = settings.editorFont
+        let features: [[NSFontDescriptor.FeatureKey: Int]] = [
+            [.typeIdentifier: kNumberSpacingType, .selectorIdentifier: kMonospacedNumbersSelector]
+        ]
+        let descriptor = font.fontDescriptor.addingAttributes([.featureSettings: features])
+        gutter.lineFont = NSFont(descriptor: descriptor, size: font.pointSize * 0.85) ?? font
+        gutter.textFont = font
         gutter.needsDisplay = true
     }
 }

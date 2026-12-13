@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Container for a single pane with its tab bar and content area
 struct PaneContainerView<Content: View, EmptyContent: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var pane: PaneState
     let controller: SplitViewController
     let contentBuilder: (TabItem, PaneID) -> Content
@@ -27,9 +28,15 @@ struct PaneContainerView<Content: View, EmptyContent: View>: View {
             // Content area
             contentArea
                 .clipped()
+                .overlay {
+                    if case .split = controller.rootNode {
+                        PaneFocusOverlay(isFocused: isFocused, reduceMotion: reduceMotion)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .textBackgroundColor))
     }
 
     // MARK: - Content Area
@@ -48,7 +55,7 @@ struct PaneContainerView<Content: View, EmptyContent: View>: View {
                 }
 
             case .keepAllAlive:
-                // Keep all tab views alive using a flat AppKit container.
+                // Keep visited tab views alive using a flat AppKit container.
                 // Each tab gets its own CursorPassthroughHostingView managed at
                 // the AppKit level. isHidden prevents cursor rect leaking.
                 // This avoids nested SwiftUI hosting views which cause
@@ -70,6 +77,29 @@ struct PaneContainerView<Content: View, EmptyContent: View>: View {
     private var emptyPaneView: some View {
         emptyPaneBuilder(pane.id)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct PaneFocusOverlay: View {
+    let isFocused: Bool
+    let reduceMotion: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Rectangle()
+            .fill(.black.opacity(isFocused ? 0 : (colorScheme == .dark ? 0.10 : 0.07)))
+            .overlay {
+                if !reduceMotion {
+                    Rectangle()
+                        .strokeBorder(Color.accentColor, lineWidth: 1)
+                        .keyframeAnimator(initialValue: 0.0, trigger: isFocused) { border, opacity in
+                            border.opacity(isFocused ? opacity : 0)
+                        } keyframes: { _ in
+                            MoveKeyframe(0.65)
+                            CubicKeyframe(0, duration: 0.12)
+                        }
+                }
+            }
     }
 }
 
@@ -114,86 +144,46 @@ private struct TabContentContainer<Content: View>: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         let container = NSView()
-        for tab in tabs {
-            if let cached = pane.hostingViewCache[tab.id] {
-                // Reuse hosting view preserved across pane collapse
-                cached.removeFromSuperview()
-                cached.isHidden = tab.id != selectedTabId
-                cached.rootView = AnyView(
-                    contentBuilder(tab, paneId)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                )
-                container.addSubview(cached)
-                NSLayoutConstraint.activate([
-                    cached.topAnchor.constraint(equalTo: container.topAnchor),
-                    cached.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                    cached.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                    cached.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-                ])
-                context.coordinator.hostingViews[tab.id] = cached
-            } else {
-                addHostingView(for: tab, to: container, coordinator: context.coordinator)
-            }
-        }
-        // Sync cache with current hosting views
-        pane.hostingViewCache = context.coordinator.hostingViews
+        pane.hostingContentContainer = container
+        updateHostedTabs(in: container)
         return container
     }
 
     func updateNSView(_ container: NSView, context: Context) {
-        let coordinator = context.coordinator
+        // A collapsing split can leave an old view mounted for another update.
+        guard pane.hostingContentContainer === container else { return }
+        updateHostedTabs(in: container)
+    }
+
+    private func updateHostedTabs(in container: NSView) {
         let currentTabIds = Set(tabs.map(\.id))
 
-        // Remove hosting views for tabs that no longer exist
-        for (tabId, hosting) in coordinator.hostingViews where !currentTabIds.contains(tabId) {
+        for (tabId, hosting) in pane.hostingViewCache where !currentTabIds.contains(tabId) {
             hosting.removeFromSuperview()
-            coordinator.hostingViews.removeValue(forKey: tabId)
             pane.hostingViewCache.removeValue(forKey: tabId)
         }
 
-        // Add or update hosting views
         for tab in tabs {
-            if let hosting = coordinator.hostingViews[tab.id] {
-                // Update visibility
-                hosting.isHidden = tab.id != selectedTabId
-                // Update content
-                hosting.rootView = AnyView(
-                    contentBuilder(tab, paneId)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                )
+            let cached = pane.hostingViewCache[tab.id]
+            let isSelected = tab.id == selectedTabId
+            guard isSelected || cached != nil else { continue }
+
+            let content = AnyView(contentBuilder(tab, paneId).frame(maxWidth: .infinity, maxHeight: .infinity))
+            let hosting: CursorPassthroughHostingView<AnyView>
+            if let cached {
+                hosting = cached
+                hosting.rootView = content
             } else {
-                // New tab -- add hosting view
-                addHostingView(for: tab, to: container, coordinator: coordinator)
+                hosting = CursorPassthroughHostingView(rootView: content)
+                hosting.autoresizingMask = [.width, .height]
+                pane.hostingViewCache[tab.id] = hosting
+            }
+            hosting.isHidden = !isSelected
+            if hosting.superview !== container {
+                hosting.removeFromSuperview()
+                hosting.frame = container.bounds
+                container.addSubview(hosting)
             }
         }
-
-        // Keep cache in sync
-        pane.hostingViewCache = coordinator.hostingViews
-    }
-
-    private func addHostingView(for tab: TabItem, to container: NSView, coordinator: Coordinator) {
-        let content = AnyView(
-            contentBuilder(tab, paneId)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        )
-        let hosting = CursorPassthroughHostingView(rootView: content)
-        hosting.translatesAutoresizingMaskIntoConstraints = false
-        hosting.isHidden = tab.id != selectedTabId
-        container.addSubview(hosting)
-        NSLayoutConstraint.activate([
-            hosting.topAnchor.constraint(equalTo: container.topAnchor),
-            hosting.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            hosting.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            hosting.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-        ])
-        coordinator.hostingViews[tab.id] = hosting
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    class Coordinator {
-        var hostingViews: [UUID: CursorPassthroughHostingView<AnyView>] = [:]
     }
 }

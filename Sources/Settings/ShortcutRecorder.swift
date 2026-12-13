@@ -18,8 +18,9 @@ struct ShortcutRecorderView: View {
                     isRecording.toggle()
                 } label: {
                     if isRecording {
-                        Text(String(localized: "shortcut.press_keys", defaultValue: "Press keys..."))
-                            .foregroundStyle(.orange)
+                        Text(String(localized: "shortcut.press_keys", defaultValue: "Press keys…")
+                            .replacingOccurrences(of: "...", with: "…"))
+                            .foregroundStyle(.tint)
                     } else if shortcut.isEmpty {
                         Text(String(localized: "shortcut.click_to_record", defaultValue: "Click to record"))
                             .foregroundStyle(.secondary)
@@ -29,12 +30,14 @@ struct ShortcutRecorderView: View {
                     }
                 }
                 .buttonStyle(.bordered)
+                .accessibilityLabel(Text(label))
                 .background(
                     ShortcutRecorderHelper(
                         isRecording: $isRecording,
                         shortcut: $shortcut,
                         shortcutKeys: $shortcutKeys
                     )
+                    .accessibilityHidden(true)
                 )
 
                 if !shortcut.isEmpty {
@@ -46,6 +49,7 @@ struct ShortcutRecorderView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel(Text(String(localized: "shortcut.clear", defaultValue: "Clear shortcut")))
                 }
             }
 
@@ -68,6 +72,9 @@ struct ShortcutRecorderHelper: NSViewRepresentable {
             shortcutKeys = keys
             isRecording = false
         }
+        view.onCancelRecording = {
+            isRecording = false
+        }
         return view
     }
 
@@ -81,6 +88,7 @@ struct ShortcutRecorderHelper: NSViewRepresentable {
 class ShortcutRecorderNSView: NSView {
     var isRecording = false
     var onShortcutRecorded: ((ShortcutKeys, String) -> Void)?
+    var onCancelRecording: (() -> Void)?
 
     private var monitor: Any?
     private var tripleTapTimestamps: [String: [Date]] = [:]
@@ -101,8 +109,15 @@ class ShortcutRecorderNSView: NSView {
     }
 
     private func setupMonitor() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+        tripleTapTimestamps.removeAll()
+        guard window != nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
-            guard let self = self, self.isRecording else { return event }
+            guard let self, self.isRecording, let window = self.window,
+                  event.window === window || (event.window == nil && window.isKeyWindow) else { return event }
 
             if event.type == .flagsChanged {
                 let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -130,6 +145,11 @@ class ShortcutRecorderNSView: NSView {
 
             if event.type == .keyDown {
                 let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if modifiers.isEmpty, Int(event.keyCode) == kVK_Escape {
+                    self.tripleTapTimestamps.removeAll()
+                    self.onCancelRecording?()
+                    return nil
+                }
                 guard !modifiers.isEmpty else { return event }
 
                 let keyCode = event.keyCode

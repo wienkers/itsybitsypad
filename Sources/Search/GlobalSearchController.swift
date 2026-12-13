@@ -1,142 +1,132 @@
-import Cocoa
+import AppKit
+import Bonsplit
 
-/// Borderless panel that can take key focus so the search field is typeable.
-private final class GlobalSearchPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-}
-
-/// Presents the Spotlight-style global search overlay as a child of the editor window.
 @MainActor
 final class GlobalSearchController {
-    /// Supplies the tabs to search.
     var tabsProvider: () -> [GlobalSearch.Source] = { [] }
-    /// Reveals a chosen match in the editor (tab id + range in that tab's content).
-    var onReveal: ((UUID, NSRange) -> Void)?
+    var openTabsProvider: () -> [Tab] = { [] }
+    var onActivate: ((GlobalSearchView.Selection) -> Void)?
+    var onVisibilityChange: ((Bool) -> Void)?
+    var restoreEditorFocus: (() -> Void)?
 
     private let contentView = GlobalSearchView()
-    private var panel: GlobalSearchPanel?
-    private weak var parentWindow: NSWindow?
-    private var resignObserver: Any?
-    private var isShown = false
-    private var lastResignDismissAt: Date?
+    private var overlay: SearchOverlay?
+    private var resignObserver: NSObjectProtocol?
 
-    private static let panelWidth: CGFloat = 600
-    private static let panelHeight: CGFloat = 420
-    private static let topInset: CGFloat = 100
-    /// Clicking the toolbar icon while open resigns the panel's key state (closing it) just
-    /// before the toolbar action fires; this window treats that follow-up as "stay closed".
-    private static let reopenSuppressionWindow: TimeInterval = 0.3
+    var isVisible: Bool { overlay != nil }
 
-    var isVisible: Bool { isShown }
-
-    /// Opens the overlay, or closes it if already open (⇧⌘F / toolbar icon toggle).
-    func toggle(over parent: NSWindow) {
-        if isShown {
+    func toggle(over parent: NSWindow, tabBarHeight: CGFloat) {
+        if isVisible {
             dismiss()
-            return
-        }
-        // A click that just closed the overlay (via resign) shouldn't immediately reopen it.
-        if let last = lastResignDismissAt, Date().timeIntervalSince(last) < Self.reopenSuppressionWindow {
-            return
-        }
-        present(over: parent)
-    }
-
-    func present(over parent: NSWindow) {
-        parentWindow = parent
-
-        let panel = self.panel ?? makePanel()
-        self.panel = panel
-        applyTheme(to: panel)
-        isShown = true
-
-        position(panel, over: parent)
-        parent.addChildWindow(panel, ordered: .above)
-        panel.makeKeyAndOrderFront(nil)
-        contentView.prepareForDisplay()
-
-        // Dismiss when the overlay loses key focus (e.g. clicking back into the editor).
-        if resignObserver == nil {
-            resignObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.didResignKeyNotification,
-                object: panel,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.dismiss(viaResign: true) }
-            }
+        } else {
+            present(over: parent, tabBarHeight: tabBarHeight)
         }
     }
 
-    func dismiss(viaResign: Bool = false) {
-        guard isShown, let panel else { return }
-        isShown = false
-        if viaResign { lastResignDismissAt = Date() }
+    private func present(over parent: NSWindow, tabBarHeight: CGFloat) {
+        guard let parentContent = parent.contentView else { return }
+        let overlay = SearchOverlay(frame: parentContent.bounds, tabBarHeight: tabBarHeight)
+        overlay.onDismiss = { [weak self] in self?.dismiss() }
+        overlay.glass.contentView = contentView
+
+        contentView.tabsProvider = { [weak self] in self?.tabsProvider() ?? [] }
+        contentView.onClose = { [weak self] in self?.dismiss() }
+        contentView.onActivate = { [weak self] selection in
+            guard let self else { return }
+            self.dismiss(restoreFocus: false)
+            self.onActivate?(selection)
+            self.restoreEditorFocus?()
+        }
+
+        self.overlay = overlay
+        applyTheme(SyntaxHighlightCoordinator.resolvedTheme())
+        if let container = parentContent as? EditorContentContainer {
+            container.addEditorContent(overlay)
+        } else {
+            parentContent.addSubview(overlay, positioned: .above, relativeTo: nil)
+        }
+        overlay.layoutSubtreeIfNeeded()
+        onVisibilityChange?(true)
+        let openFilePaths = Set(TabStore.shared.tabs.compactMap { $0.fileURL?.standardizedFileURL.path })
+        let filteredRecents = NSDocumentController.shared.recentDocumentURLs.filter {
+            !openFilePaths.contains($0.standardizedFileURL.path)
+        }
+        contentView.prepareForDisplay(
+            openTabs: openTabsProvider(), recentURLs: filteredRecents
+        )
+
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: parent, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dismiss() }
+        }
+    }
+
+    func dismiss(restoreFocus: Bool = true) {
+        guard let overlay else { return }
+        self.overlay = nil
         if let resignObserver {
             NotificationCenter.default.removeObserver(resignObserver)
             self.resignObserver = nil
         }
-        parentWindow?.removeChildWindow(panel)
-        panel.orderOut(nil)
-        parentWindow?.makeKey()
-    }
 
-    // MARK: - Panel construction
-
-    private func makePanel() -> GlobalSearchPanel {
-        let panel = GlobalSearchPanel(
-            contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: Self.panelHeight),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.isFloatingPanel = true
-        panel.level = .floating
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.hidesOnDeactivate = true
-        panel.isMovableByWindowBackground = false
-
-        let container = NSView()
-        container.wantsLayer = true
-        container.layer?.cornerRadius = 12
-        container.layer?.masksToBounds = true
-        container.layer?.borderWidth = 1
-
-        contentView.translatesAutoresizingMaskIntoConstraints = false
-        contentView.onActivate = { [weak self] tabID, range in
-            self?.dismiss()
-            self?.onReveal?(tabID, range)
+        // End search field editing before removing its field editor from the responder chain.
+        overlay.window?.makeFirstResponder(nil)
+        contentView.cancelSearch()
+        overlay.glass.contentView = nil
+        overlay.removeFromSuperview()
+        onVisibilityChange?(false)
+        if restoreFocus {
+            restoreEditorFocus?()
         }
-        contentView.onClose = { [weak self] in self?.dismiss() }
-        contentView.tabsProvider = { [weak self] in self?.tabsProvider() ?? [] }
-
-        container.addSubview(contentView)
-        NSLayoutConstraint.activate([
-            contentView.topAnchor.constraint(equalTo: container.topAnchor),
-            contentView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            contentView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            contentView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-        ])
-
-        panel.contentView = container
-        return panel
     }
 
-    private func position(_ panel: NSPanel, over parent: NSWindow) {
-        let parentFrame = parent.frame
-        let x = parentFrame.midX - Self.panelWidth / 2
-        let y = parentFrame.maxY - Self.topInset - Self.panelHeight
-        panel.setFrame(NSRect(x: x, y: y, width: Self.panelWidth, height: Self.panelHeight), display: true)
+    func moveSelection(by offset: Int) {
+        contentView.moveSelection(by: offset)
     }
 
-    private func applyTheme(to panel: NSPanel) {
-        let theme = EditorTheme.current(for: SettingsStore.shared.appearanceOverride)
-        contentView.isDark = theme.isDark
-        contentView.themeBackground = theme.background
-        panel.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+    func applyTheme(_ theme: EditorTheme) {
+        overlay?.glass.tintColor = theme.background.withAlphaComponent(theme.isDark ? 0.30 : 0.24)
+    }
+}
 
-        let border: NSColor = theme.isDark ? .white : .black
-        (panel.contentView)?.layer?.borderColor = (theme.background.blended(withFraction: 0.18, of: border) ?? .gridColor).cgColor
+private final class SearchOverlay: NSView {
+    let glass = NSGlassEffectView()
+    var onDismiss: (() -> Void)?
+    private let tabBarHeight: CGFloat
+
+    override var isFlipped: Bool { true }
+
+    init(frame: NSRect, tabBarHeight: CGFloat) {
+        self.tabBarHeight = tabBarHeight
+        super.init(frame: frame)
+        autoresizingMask = [.width, .height]
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.13).cgColor
+
+        glass.cornerRadius = 14
+        addSubview(glass)
+        needsLayout = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        super.resizeSubviews(withOldSize: oldSize)
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let width = max(0, min(540, bounds.width - 24))
+        let height = max(0, min(380, bounds.height - tabBarHeight - 22))
+        glass.frame = NSRect(x: (bounds.width - width) / 2, y: tabBarHeight + 10, width: width, height: height)
+        glass.contentView?.setFrameSize(glass.bounds.size)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if !glass.frame.contains(convert(event.locationInWindow, from: nil)) {
+            onDismiss?()
+        }
     }
 }

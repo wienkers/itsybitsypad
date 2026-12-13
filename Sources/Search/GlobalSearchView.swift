@@ -1,19 +1,32 @@
-import Cocoa
+import AppKit
+import Bonsplit
 
-/// Spotlight-style global search content: a search field above a grouped results list.
-/// Searches across all open tabs and reveals the chosen match in the editor.
+/// In-window search field and grouped keyboard-selectable results.
 final class GlobalSearchView: NSView, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    enum Selection {
+        case tab(TabID)
+        case recentFile(URL)
+        case match(tabID: UUID, NSRange)
+    }
 
-    /// Called when the user activates a match (tab id + range in that tab's content).
-    var onActivate: ((UUID, NSRange) -> Void)?
-    /// Called when the user dismisses the overlay (Esc).
+    var onActivate: ((Selection) -> Void)?
     var onClose: (() -> Void)?
-    /// Supplies the tabs to search. Injected so the view stays decoupled from TabStore.
     var tabsProvider: () -> [GlobalSearch.Source] = { [] }
 
     private enum Row {
-        case header(GlobalSearchTabResult)
+        case header(title: String, count: Int? = nil)
+        case openTab(Tab)
+        case recentFile(URL)
         case match(tabID: UUID, GlobalSearchMatch)
+
+        var selection: Selection? {
+            switch self {
+            case .header: nil
+            case .openTab(let tab): .tab(tab.id)
+            case .recentFile(let url): .recentFile(url)
+            case .match(let id, let match): .match(tabID: id, match.range)
+            }
+        }
     }
 
     private let searchField = NSSearchField()
@@ -21,16 +34,14 @@ final class GlobalSearchView: NSView, NSSearchFieldDelegate, NSTableViewDataSour
     private let tableView = NSTableView()
     private let emptyLabel = NSTextField(labelWithString: "")
 
+    private var quickRows: [Row] = []
     private var rows: [Row] = []
-    private var selectedRow: Int?
+    private var searchTask: Task<[GlobalSearchTabResult], Never>?
+    private var currentQuery: String?
+    private var queryGeneration: UInt64 = 0
 
     private static let headerRowID = NSUserInterfaceItemIdentifier("gsHeader")
-    private static let matchRowID = NSUserInterfaceItemIdentifier("gsMatch")
-    private static let headerHeight: CGFloat = 24
-    private static let matchHeight: CGFloat = 24
-
-    var isDark = false { didSet { applyTheme() } }
-    var themeBackground: NSColor = .windowBackgroundColor { didSet { applyTheme() } }
+    private static let resultRowID = NSUserInterfaceItemIdentifier("gsResult")
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -43,16 +54,18 @@ final class GlobalSearchView: NSView, NSSearchFieldDelegate, NSTableViewDataSour
     }
 
     private func setup() {
-        wantsLayer = true
-
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.placeholderString = String(localized: "search.global.placeholder", defaultValue: "Search all tabs…")
-        searchField.target = self
-        searchField.action = #selector(searchChanged)
-        searchField.sendsSearchStringImmediately = true
-        searchField.font = NSFont.systemFont(ofSize: 15)
+        searchField.font = NSFont.systemFont(ofSize: 18)
+        searchField.isBezeled = false
+        searchField.isBordered = false
+        searchField.drawsBackground = false
         searchField.focusRingType = .none
         searchField.delegate = self
+        searchField.target = self
+        searchField.action = #selector(searchChanged)
+        searchField.sendsWholeSearchString = true
+        searchField.setAccessibilityLabel(searchField.placeholderString)
 
         let divider = NSBox()
         divider.translatesAutoresizingMaskIntoConstraints = false
@@ -64,12 +77,12 @@ final class GlobalSearchView: NSView, NSSearchFieldDelegate, NSTableViewDataSour
         tableView.headerView = nil
         tableView.backgroundColor = .clear
         tableView.selectionHighlightStyle = .regular
-        tableView.intercellSpacing = NSSize(width: 0, height: 0)
+        tableView.intercellSpacing = .zero
         tableView.dataSource = self
         tableView.delegate = self
         tableView.target = self
         tableView.action = #selector(tableClicked)
-        tableView.style = .plain
+        tableView.style = .inset
 
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.documentView = tableView
@@ -78,7 +91,7 @@ final class GlobalSearchView: NSView, NSSearchFieldDelegate, NSTableViewDataSour
         scrollView.autohidesScrollers = true
 
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        emptyLabel.font = NSFont.systemFont(ofSize: 12)
+        emptyLabel.font = NSFont.systemFont(ofSize: 13)
         emptyLabel.textColor = .secondaryLabelColor
         emptyLabel.alignment = .center
 
@@ -88,148 +101,147 @@ final class GlobalSearchView: NSView, NSSearchFieldDelegate, NSTableViewDataSour
         addSubview(emptyLabel)
 
         NSLayoutConstraint.activate([
-            searchField.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            searchField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            searchField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            searchField.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+            searchField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 15),
+            searchField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -15),
             searchField.heightAnchor.constraint(equalToConstant: 28),
 
             divider.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 10),
-            divider.leadingAnchor.constraint(equalTo: leadingAnchor),
-            divider.trailingAnchor.constraint(equalTo: trailingAnchor),
+            divider.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            divider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
 
-            scrollView.topAnchor.constraint(equalTo: divider.bottomAnchor),
+            scrollView.topAnchor.constraint(equalTo: divider.bottomAnchor, constant: 4),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
 
             emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
             emptyLabel.topAnchor.constraint(equalTo: scrollView.topAnchor, constant: 24),
         ])
-
-        reload()
     }
 
-    /// Resets the field and results, then focuses the search field. Called on present.
-    func prepareForDisplay() {
+    func prepareForDisplay(openTabs: [Tab], recentURLs: [URL]) {
         searchField.stringValue = ""
-        reload()
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let window = self.window else { return }
-            window.makeFirstResponder(self.searchField)
+        quickRows = []
+        if !openTabs.isEmpty {
+            quickRows.append(.header(title: String(localized: "search.global.open_tabs", defaultValue: "Open tabs")))
+            quickRows.append(contentsOf: openTabs.map(Row.openTab))
         }
+        if !recentURLs.isEmpty {
+            quickRows.append(.header(title: String(localized: "search.global.recent_files", defaultValue: "Recent files")))
+            quickRows.append(contentsOf: recentURLs.map(Row.recentFile))
+        }
+        searchChanged()
+        window?.makeFirstResponder(searchField)
+    }
+
+    func cancelSearch() {
+        queryGeneration &+= 1
+        currentQuery = nil
+        searchTask?.cancel()
+        searchTask = nil
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        searchChanged()
     }
 
     @objc private func searchChanged() {
-        reload()
-    }
-
-    private func reload() {
-        let query = searchField.stringValue
-        let results = GlobalSearch.run(query: query, in: tabsProvider())
-
-        rows = results.flatMap { result -> [Row] in
-            [.header(result)] + result.matches.map { .match(tabID: result.tabID, $0) }
+        let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard currentQuery != query else { return }
+        cancelSearch()
+        currentQuery = query
+        guard !query.isEmpty else {
+            showRows(quickRows, emptyMessage: String(localized: "search.global.empty", defaultValue: "No open tabs or recent files"))
+            return
         }
 
+        let generation = queryGeneration
+        let sources = tabsProvider()
+        let worker = Task.detached(priority: .userInitiated) {
+            GlobalSearch.run(query: query, in: sources)
+        }
+        searchTask = worker
+
+        Task { [weak self] in
+            let results = await worker.value
+            guard let self, !worker.isCancelled, self.queryGeneration == generation else { return }
+            self.searchTask = nil
+            let rows = results.flatMap { result -> [Row] in
+                [.header(title: result.tabName, count: result.matches.count)] +
+                    result.matches.map { .match(tabID: result.tabID, $0) }
+            }
+            self.showRows(rows, emptyMessage: String(localized: "search.global.no_matches", defaultValue: "No matches"))
+        }
+    }
+
+    private func showRows(_ rows: [Row], emptyMessage: String? = nil) {
+        self.rows = rows
         tableView.reloadData()
-
-        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            emptyLabel.stringValue = String(localized: "search.global.hint", defaultValue: "Search across all open tabs")
-            emptyLabel.isHidden = false
-        } else if rows.isEmpty {
-            emptyLabel.stringValue = String(localized: "search.global.no_matches", defaultValue: "No matches")
-            emptyLabel.isHidden = false
-        } else {
-            emptyLabel.isHidden = true
-        }
-
-        selectRow(firstSelectableRow())
-    }
-
-    // MARK: - Selection
-
-    private func firstSelectableRow() -> Int? {
-        rows.firstIndex { if case .match = $0 { return true } else { return false } }
-    }
-
-    private func nextSelectableRow(after row: Int?) -> Int? {
-        let start = (row ?? -1) + 1
-        guard start < rows.count else { return row }
-        for i in start..<rows.count {
-            if case .match = rows[i] { return i }
-        }
-        return row
-    }
-
-    private func previousSelectableRow(before row: Int?) -> Int? {
-        guard let row, row > 0 else { return row }
-        for i in stride(from: row - 1, through: 0, by: -1) {
-            if case .match = rows[i] { return i }
-        }
-        return row
-    }
-
-    private func selectRow(_ index: Int?) {
-        selectedRow = index
-        if let index {
-            tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
-            tableView.scrollRowToVisible(index)
+        emptyLabel.stringValue = emptyMessage ?? ""
+        emptyLabel.isHidden = !rows.isEmpty || emptyMessage == nil
+        if let first = rows.firstIndex(where: { $0.selection != nil }) {
+            selectRow(first)
         } else {
             tableView.deselectAll(nil)
         }
     }
 
-    private func activateRow(_ index: Int?) {
-        guard let index, index < rows.count, case .match(let tabID, let match) = rows[index] else { return }
-        onActivate?(tabID, match.range)
+    func moveSelection(by offset: Int) {
+        let start = tableView.selectedRow + offset
+        var index = start
+        while rows.indices.contains(index) {
+            if rows[index].selection != nil {
+                selectRow(index)
+                return
+            }
+            index += offset
+        }
     }
 
-    // MARK: - NSSearchFieldDelegate
+    private func selectRow(_ index: Int) {
+        tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        tableView.scrollRowToVisible(index)
+    }
 
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        switch commandSelector {
+    private func activateRow(_ index: Int) {
+        guard rows.indices.contains(index), let selection = rows[index].selection else { return }
+        onActivate?(selection)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        switch selector {
         case #selector(NSResponder.moveDown(_:)):
-            selectRow(nextSelectableRow(after: selectedRow))
-            return true
+            moveSelection(by: 1)
         case #selector(NSResponder.moveUp(_:)):
-            selectRow(previousSelectableRow(before: selectedRow))
-            return true
+            moveSelection(by: -1)
         case #selector(NSResponder.insertNewline(_:)):
-            activateRow(selectedRow)
-            return true
+            activateRow(tableView.selectedRow)
         case #selector(NSResponder.cancelOperation(_:)):
             onClose?()
-            return true
         default:
             return false
         }
+        return true
     }
-
-    // MARK: - Table click
 
     @objc private func tableClicked() {
-        let clicked = tableView.clickedRow
-        guard clicked >= 0, clicked < rows.count else { return }
-        if case .match = rows[clicked] {
-            selectRow(clicked)
-            activateRow(clicked)
+        let index = tableView.clickedRow
+        guard rows.indices.contains(index), rows[index].selection != nil else {
+            window?.makeFirstResponder(searchField)
+            return
         }
-        // Keep typing fluid: clicking a header shouldn't steal focus from the field.
-        window?.makeFirstResponder(searchField)
+        activateRow(index)
     }
-
-    // MARK: - NSTableViewDataSource / Delegate
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        if case .header = rows[row] { return Self.headerHeight }
-        return Self.matchHeight
+        rows[row].selection == nil ? 24 : 28
     }
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
-        if case .match = rows[row] { return true }
-        return false
+        rows[row].selection != nil
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
@@ -237,31 +249,28 @@ final class GlobalSearchView: NSView, NSSearchFieldDelegate, NSTableViewDataSour
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        switch rows[row] {
-        case .header(let result):
-            let view = (tableView.makeView(withIdentifier: Self.headerRowID, owner: self) as? GlobalSearchHeaderCell) ?? {
-                let v = GlobalSearchHeaderCell()
-                v.identifier = Self.headerRowID
-                return v
-            }()
-            view.configure(name: result.tabName, count: result.matches.count)
-            return view
-        case .match(_, let match):
-            let view = (tableView.makeView(withIdentifier: Self.matchRowID, owner: self) as? GlobalSearchMatchCell) ?? {
-                let v = GlobalSearchMatchCell()
-                v.identifier = Self.matchRowID
-                return v
-            }()
-            view.configure(match: match)
+        if case .header(let title, let count) = rows[row] {
+            let view = tableView.makeView(withIdentifier: Self.headerRowID, owner: self) as? GlobalSearchHeaderCell
+                ?? GlobalSearchHeaderCell()
+            view.identifier = Self.headerRowID
+            view.configure(name: title, count: count)
             return view
         }
-    }
 
-    // MARK: - Theme
-
-    private func applyTheme() {
-        layer?.backgroundColor = themeBackground.cgColor
-        appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        let view = tableView.makeView(withIdentifier: Self.resultRowID, owner: self) as? GlobalSearchResultCell
+            ?? GlobalSearchResultCell()
+        view.identifier = Self.resultRowID
+        switch rows[row] {
+        case .header:
+            break
+        case .openTab(let tab):
+            view.configure(title: tab.title, detail: nil, toolTip: nil)
+        case .recentFile(let url):
+            view.configure(title: url.lastPathComponent, detail: url.deletingLastPathComponent().lastPathComponent, toolTip: url.path)
+        case .match(_, let match):
+            view.configure(match: match)
+        }
+        return view
     }
 }
 
@@ -296,45 +305,57 @@ private final class GlobalSearchHeaderCell: NSTableCellView {
         icon.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)
         icon.contentTintColor = .secondaryLabelColor
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
+        icon.setContentHuggingPriority(.required, for: .horizontal)
 
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
         nameLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         nameLabel.textColor = .secondaryLabelColor
         nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let titleStack = NSStackView(views: [icon, nameLabel])
+        titleStack.orientation = .horizontal
+        titleStack.alignment = .centerY
+        titleStack.spacing = 5
+        titleStack.detachesHiddenViews = true
+        titleStack.translatesAutoresizingMaskIntoConstraints = false
 
         countLabel.translatesAutoresizingMaskIntoConstraints = false
         countLabel.font = NSFont.systemFont(ofSize: 11)
-        countLabel.textColor = .tertiaryLabelColor
+        countLabel.textColor = .secondaryLabelColor
+        countLabel.setContentHuggingPriority(.required, for: .horizontal)
 
-        addSubview(icon)
-        addSubview(nameLabel)
+        addSubview(titleStack)
         addSubview(countLabel)
 
         NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            titleStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            titleStack.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            nameLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 5),
-            nameLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-            countLabel.leadingAnchor.constraint(greaterThanOrEqualTo: nameLabel.trailingAnchor, constant: 8),
+            countLabel.leadingAnchor.constraint(greaterThanOrEqualTo: titleStack.trailingAnchor, constant: 8),
             countLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             countLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
 
-    func configure(name: String, count: Int) {
+    func configure(name: String, count: Int?) {
         nameLabel.stringValue = name
+        icon.isHidden = count == nil
+        guard let count else {
+            countLabel.stringValue = ""
+            return
+        }
         countLabel.stringValue = count == 1
             ? String(localized: "search.global.match_one", defaultValue: "1 match")
             : String(localized: "search.global.match_many", defaultValue: "\(count) matches")
     }
 }
 
-// MARK: - Match cell
+// MARK: - Result cell
 
-private final class GlobalSearchMatchCell: NSTableCellView {
+private final class GlobalSearchResultCell: NSTableCellView {
     private let label = NSTextField(labelWithString: "")
+    private let badge = NSTextField(labelWithString: "")
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -347,28 +368,67 @@ private final class GlobalSearchMatchCell: NSTableCellView {
     }
 
     private func setup() {
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.font = NSFont.systemFont(ofSize: 12)
+        label.font = NSFont.systemFont(ofSize: 13)
         label.lineBreakMode = .byTruncatingTail
         label.cell?.usesSingleLineMode = true
-        addSubview(label)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textField = label
 
+        badge.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        badge.alignment = .center
+        badge.wantsLayer = true
+        badge.layer?.cornerRadius = 4
+        badge.layer?.backgroundColor = NSColor.gray.withAlphaComponent(0.20).cgColor
+        badge.widthAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
+
+        let stack = NSStackView(views: [badge, label])
+        stack.alignment = .centerY
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 29),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
 
-    func configure(match: GlobalSearchMatch) {
-        // Only the font weight encodes the highlight (no colour), so it reads correctly
-        // both normally and on the emphasized selection background.
-        let attributed = NSMutableAttributedString(string: match.snippet)
-        if match.highlightRange.location != NSNotFound,
-           NSMaxRange(match.highlightRange) <= (match.snippet as NSString).length {
-            attributed.addAttribute(.font, value: NSFont.systemFont(ofSize: 12, weight: .bold), range: match.highlightRange)
+    func configure(title: String, detail: String?, toolTip: String?) {
+        badge.isHidden = true
+        self.toolTip = toolTip
+        let text = NSMutableAttributedString(string: title)
+        if let detail, !detail.isEmpty {
+            text.append(NSAttributedString(
+                string: "   " + detail,
+                attributes: [.font: NSFont.systemFont(ofSize: 11)]
+            ))
         }
-        label.attributedStringValue = attributed
+        label.attributedStringValue = text
+    }
+
+    func configure(match: GlobalSearchMatch) {
+        toolTip = nil
+        badge.isHidden = match.highlightRange.location == NSNotFound
+        badge.stringValue = match.lineNumber.formatted(.number.grouping(.never))
+        badge.setAccessibilityLabel(String(localized: "search.global.line_number", defaultValue: "Line \(match.lineNumber)"))
+
+        let text = NSMutableAttributedString(string: match.snippet)
+        if match.highlightRange.location != NSNotFound,
+           NSMaxRange(match.highlightRange) <= text.length {
+            text.addAttribute(.font, value: NSFont.systemFont(ofSize: 13, weight: .bold), range: match.highlightRange)
+        }
+        label.attributedStringValue = text
+    }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet {
+            badge.cell?.backgroundStyle = backgroundStyle
+            let emphasized = backgroundStyle == .emphasized
+            badge.textColor = emphasized ? .white : .secondaryLabelColor
+            badge.layer?.backgroundColor = (emphasized
+                ? NSColor.white.withAlphaComponent(0.22)
+                : NSColor.gray.withAlphaComponent(0.20)).cgColor
+        }
     }
 }

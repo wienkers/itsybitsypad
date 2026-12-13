@@ -1,5 +1,5 @@
 import XCTest
-@testable import ItsypadCore
+@testable import NotepadCore
 
 final class ListHelperTests: XCTestCase {
 

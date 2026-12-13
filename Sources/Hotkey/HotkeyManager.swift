@@ -5,8 +5,7 @@ class HotkeyManager {
     static let shared = HotkeyManager()
 
     private var hotkeyRef: EventHotKeyRef?
-    private var hotkeyID: EventHotKeyID?
-    private var clipboardHotkeyRef: EventHotKeyRef?
+    private static let hotkey = EventHotKeyID(signature: OSType(0x4E50_4144), id: 1) // "NPAD"
 
     // Multi-tap tracking (double-tap by default; see modifierTapCount)
     private var modifierPressTimestamps: [String: [Date]] = [:]
@@ -26,7 +25,7 @@ class HotkeyManager {
     }
 
     @objc private func settingsChanged() {
-        reregister()
+        register()
     }
 
     // MARK: - Carbon hotkeys
@@ -38,7 +37,7 @@ class HotkeyManager {
             GetApplicationEventTarget(),
             { (_, event, _) -> OSStatus in
                 var hotkeyID = EventHotKeyID()
-                GetEventParameter(
+                let status = GetEventParameter(
                     event,
                     EventParamName(kEventParamDirectObject),
                     EventParamType(typeEventHotKeyID),
@@ -47,15 +46,12 @@ class HotkeyManager {
                     nil,
                     &hotkeyID
                 )
+                guard status == noErr else { return status }
+                guard hotkeyID.signature == HotkeyManager.hotkey.signature,
+                      hotkeyID.id == HotkeyManager.hotkey.id else { return OSStatus(eventNotHandledErr) }
 
                 DispatchQueue.main.async {
-                    if let delegate = NSApp.delegate as? AppDelegate {
-                        if hotkeyID.id == 2 {
-                            delegate.toggleClipboard()
-                        } else {
-                            delegate.toggleWindow()
-                        }
-                    }
+                    (NSApp.delegate as? AppDelegate)?.toggleWindow()
                 }
                 return noErr
             },
@@ -68,14 +64,8 @@ class HotkeyManager {
 
     func register() {
         unregister()
-        registerMain()
-        registerClipboard()
-    }
-
-    private func registerMain() {
         guard let keys = SettingsStore.shared.shortcutKeys, !keys.isTripleTap else { return }
 
-        let id = EventHotKeyID(signature: OSType(0x4950_4144), id: 1) // "IPAD"
         var ref: EventHotKeyRef?
 
         let modifiers = carbonModifiers(from: NSEvent.ModifierFlags(rawValue: keys.modifiers))
@@ -83,7 +73,7 @@ class HotkeyManager {
         let status = RegisterEventHotKey(
             UInt32(keys.keyCode),
             modifiers,
-            id,
+            Self.hotkey,
             GetApplicationEventTarget(),
             0,
             &ref
@@ -91,48 +81,14 @@ class HotkeyManager {
 
         if status == noErr {
             hotkeyRef = ref
-            hotkeyID = id
         }
     }
 
-    private func registerClipboard() {
-        guard SettingsStore.shared.clipboardEnabled,
-              let keys = SettingsStore.shared.clipboardShortcutKeys, !keys.isTripleTap else { return }
-
-        let id = EventHotKeyID(signature: OSType(0x4950_4144), id: 2)
-        var ref: EventHotKeyRef?
-
-        let modifiers = carbonModifiers(from: NSEvent.ModifierFlags(rawValue: keys.modifiers))
-
-        let status = RegisterEventHotKey(
-            UInt32(keys.keyCode),
-            modifiers,
-            id,
-            GetApplicationEventTarget(),
-            0,
-            &ref
-        )
-
-        if status == noErr {
-            clipboardHotkeyRef = ref
-        }
-    }
-
-    func unregister() {
+    private func unregister() {
         if let ref = hotkeyRef {
             UnregisterEventHotKey(ref)
             hotkeyRef = nil
-            hotkeyID = nil
         }
-        if let ref = clipboardHotkeyRef {
-            UnregisterEventHotKey(ref)
-            clipboardHotkeyRef = nil
-        }
-    }
-
-    func reregister() {
-        unregister()
-        register()
     }
 
     private func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
@@ -199,23 +155,9 @@ class HotkeyManager {
                 return
             }
 
-            // Check clipboard shortcut
-            if settings.clipboardEnabled,
-               let keys = settings.clipboardShortcutKeys,
-               keys.isTripleTap,
-               let tap = keys.tapModifier,
-               modifier == tap || baseModifier == tap {
-                DispatchQueue.main.async {
-                    if let delegate = NSApp.delegate as? AppDelegate {
-                        delegate.toggleClipboard()
-                    }
-                }
-                return
-            }
-
             // Double-tap Command (hardcoded, after the user-configured shortcuts so those
-            // win): focus toggle – if Itsy is focused, hand the keyboard back to the
-            // previously-active app while keeping Itsy visible; otherwise refocus Itsy.
+            // win): focus toggle – if Notepad is focused, hand the keyboard back to the
+            // previously-active app while keeping Notepad visible; otherwise refocus Notepad.
             if baseModifier == "command" {
                 DispatchQueue.main.async {
                     if let delegate = NSApp.delegate as? AppDelegate {

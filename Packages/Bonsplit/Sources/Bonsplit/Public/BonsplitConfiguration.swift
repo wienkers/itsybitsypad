@@ -8,9 +8,8 @@ public enum ContentViewLifecycle: Sendable {
     /// view state like scroll position, @State variables, and focus.
     case recreateOnSwitch
 
-    /// All tab content views are kept in the view hierarchy, with non-selected tabs
-    /// hidden. This preserves all view state (scroll position, @State, focus, etc.)
-    /// at the cost of higher memory usage.
+    /// Mount tab content on first selection and keep visited tabs in the hierarchy.
+    /// Hidden tabs retain their scroll position, focus, and SwiftUI state.
     case keepAllAlive
 }
 
@@ -158,10 +157,10 @@ extension BonsplitConfiguration {
         // MARK: - Initializer
 
         public init(
-            tabBarHeight: CGFloat = 33,
+            tabBarHeight: CGFloat = 34,
             tabMinWidth: CGFloat = 140,
             tabMaxWidth: CGFloat = 220,
-            tabSpacing: CGFloat = 0,
+            tabSpacing: CGFloat = 4,
             minimumPaneWidth: CGFloat = 100,
             minimumPaneHeight: CGFloat = 100,
             showSplitButtons: Bool = true,

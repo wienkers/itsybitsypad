@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import SwiftUI
 
 /// Main controller for the split tab bar system
@@ -15,6 +15,9 @@ public final class BonsplitController {
 
     /// Configuration for behavior and appearance
     public var configuration: BonsplitConfiguration
+
+    public var isWindowKey = true
+    public var tabBarContextMenu: (() -> NSMenu?)?
 
     /// Optional content rendered at the trailing (far-right) edge of each pane's tab bar.
     /// The host app supplies a builder receiving the pane's ID; return any view (type-erased
@@ -208,6 +211,34 @@ public final class BonsplitController {
         notifyTabSelection()
     }
 
+    /// Move the focused pane's selected regular tab by the given number of positions.
+    @discardableResult
+    public func moveSelectedTab(by offset: Int) -> Bool {
+        guard let pane = internalController.focusedPane,
+              let sourceIndex = pane.tabs.firstIndex(where: { $0.id == pane.selectedTabId }),
+              !pane.tabs[sourceIndex].isPinned else { return false }
+
+        let regularCount = pane.tabs.firstIndex(where: \.isPinned) ?? pane.tabs.count
+        let (targetIndex, overflow) = sourceIndex.addingReportingOverflow(offset)
+        guard !overflow, (0..<regularCount).contains(targetIndex), targetIndex != sourceIndex else { return false }
+
+        // PaneState takes an insertion index in the array before it removes the source.
+        let insertionIndex = targetIndex > sourceIndex ? targetIndex + 1 : targetIndex
+        if configuration.appearance.enableAnimations && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            withAnimation(.easeInOut(duration: TabBarMetrics.reorderDuration)) {
+                pane.moveTab(from: sourceIndex, to: insertionIndex)
+            }
+        } else {
+            pane.moveTab(from: sourceIndex, to: insertionIndex)
+        }
+        delegate?.splitTabBar(self, didMoveTab: Tab(from: pane.tabs[targetIndex]), fromPane: pane.id, toPane: pane.id)
+        return true
+    }
+
+    public func moveSelectedTabLeft() -> Bool { moveSelectedTab(by: -1) }
+
+    public func moveSelectedTabRight() -> Bool { moveSelectedTab(by: 1) }
+
     // MARK: - Split Operations
 
     /// Split the focused pane (or specified pane)
@@ -322,6 +353,32 @@ public final class BonsplitController {
     /// Get all pane IDs
     public var allPaneIds: [PaneID] {
         internalController.rootNode.allPaneIds
+    }
+
+    /// Whether this pane occupies the top-right corner of the split tree.
+    public func isTopTrailingPane(_ paneId: PaneID) -> Bool {
+        var node = internalController.rootNode
+        while case .split(let split) = node {
+            node = split.orientation == .vertical ? split.first : split.second
+        }
+        return node.id == paneId.id
+    }
+
+    /// Whether this pane touches the leading (left) edge of the split tree.
+    public func isLeadingEdgePane(_ paneId: PaneID) -> Bool {
+        func touchesLeading(_ node: SplitNode) -> Bool {
+            switch node {
+            case .pane(let pane):
+                return pane.id == paneId
+            case .split(let split):
+                if split.orientation == .horizontal {
+                    return touchesLeading(split.first)
+                } else {
+                    return touchesLeading(split.first) || touchesLeading(split.second)
+                }
+            }
+        }
+        return touchesLeading(internalController.rootNode)
     }
 
     /// Get tab metadata by ID

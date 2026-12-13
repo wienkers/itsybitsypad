@@ -1,5 +1,5 @@
 import XCTest
-@testable import ItsypadCore
+@testable import NotepadCore
 
 final class SyntaxThemeRegistryTests: XCTestCase {
 
@@ -7,14 +7,18 @@ final class SyntaxThemeRegistryTests: XCTestCase {
         XCTAssertEqual(SyntaxThemeRegistry.themes.count, 9)
     }
 
-    func testItsypadDarkResource() {
-        let resource = SyntaxThemeRegistry.cssResource(for: "itsypad", isDark: true)
-        XCTAssertEqual(resource, "itsypad-dark.min")
+    func testNotepadDarkResource() {
+        let resource = SyntaxThemeRegistry.cssResource(for: "notepad", isDark: true)
+        XCTAssertEqual(resource, "notepad-dark.min")
     }
 
-    func testItsypadLightResource() {
-        let resource = SyntaxThemeRegistry.cssResource(for: "itsypad", isDark: false)
-        XCTAssertEqual(resource, "itsypad-light.min")
+    func testLegacyThemeAlias() {
+        XCTAssertEqual(SyntaxThemeRegistry.cssResource(for: "itsypad", isDark: true), "notepad-dark.min")
+    }
+
+    func testNotepadLightResource() {
+        let resource = SyntaxThemeRegistry.cssResource(for: "notepad", isDark: false)
+        XCTAssertEqual(resource, "notepad-light.min")
     }
 
     func testAtomOneDarkResource() {
@@ -97,13 +101,13 @@ final class SyntaxThemeRegistryTests: XCTestCase {
         XCTAssertEqual(resource, "vs.min")
     }
 
-    func testUnknownIdFallsBackToItsypadDark() {
+    func testUnknownIdFallsBackToNotepadDark() {
         let resource = SyntaxThemeRegistry.cssResource(for: "nonexistent", isDark: true)
-        XCTAssertEqual(resource, "itsypad-dark.min")
+        XCTAssertEqual(resource, "notepad-dark.min")
     }
 
-    func testUnknownIdFallsBackToItsypadLight() {
+    func testUnknownIdFallsBackToNotepadLight() {
         let resource = SyntaxThemeRegistry.cssResource(for: "nonexistent", isDark: false)
-        XCTAssertEqual(resource, "itsypad-light.min")
+        XCTAssertEqual(resource, "notepad-light.min")
     }
 }

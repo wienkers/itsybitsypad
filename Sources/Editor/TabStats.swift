@@ -14,14 +14,32 @@ struct TabStats: Equatable {
     static let wordsPerMinute = 200
 
     static func compute(content: String) -> TabStats {
-        let charactersWithSpaces = content.count
-        let charactersWithoutSpaces = content.filter { !$0.isWhitespace }.count
-        let words = content.split(whereSeparator: { $0.isWhitespace }).count
-        let lines = content.isEmpty ? 0 : content.reduce(1) { $0 + ($1 == "\n" ? 1 : 0) }
-        let paragraphs = content
-            .split(whereSeparator: { $0.isNewline })
-            .filter { !$0.allSatisfy(\.isWhitespace) }
-            .count
+        var charactersWithSpaces = 0
+        var charactersWithoutSpaces = 0
+        var words = 0
+        var lines = content.isEmpty ? 0 : 1
+        var paragraphs = 0
+        var inWord = false
+        var lineHasText = false
+        for character in content {
+            charactersWithSpaces += 1
+            if character.isWhitespace {
+                inWord = false
+                if character.isNewline {
+                    lines += 1
+                    if lineHasText { paragraphs += 1 }
+                    lineHasText = false
+                }
+            } else {
+                charactersWithoutSpaces += 1
+                lineHasText = true
+                if !inWord {
+                    words += 1
+                    inWord = true
+                }
+            }
+        }
+        if lineHasText { paragraphs += 1 }
 
         var sentences = 0
         content.enumerateSubstrings(in: content.startIndex..<content.endIndex, options: .bySentences) { substring, _, _, _ in

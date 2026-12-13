@@ -10,7 +10,7 @@ class MenuBuilder {
     func buildAppMenuItem() -> NSMenuItem {
         let menu = NSMenu()
 
-        let aboutItem = NSMenuItem(title: String(localized: "menu.app.about", defaultValue: "About Itsypad"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let aboutItem = NSMenuItem(title: String(localized: "menu.app.about", defaultValue: "About Notepad"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         aboutItem.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
         menu.addItem(aboutItem)
 
@@ -21,16 +21,9 @@ class MenuBuilder {
         settingsMenuItem.target = target
         menu.addItem(settingsMenuItem)
 
-        #if !APPSTORE
-        let updateItem = NSMenuItem(title: String(localized: "menu.app.check_for_updates", defaultValue: "Check for updates..."), action: #selector(AppDelegate.checkForUpdates), keyEquivalent: "")
-        updateItem.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: nil)
-        updateItem.target = target
-        menu.addItem(updateItem)
-        #endif
-
         menu.addItem(.separator())
 
-        let hideItem = NSMenuItem(title: String(localized: "menu.app.hide", defaultValue: "Hide Itsypad"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideItem = NSMenuItem(title: String(localized: "menu.app.hide", defaultValue: "Hide Notepad"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         hideItem.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: nil)
         menu.addItem(hideItem)
 
@@ -45,7 +38,7 @@ class MenuBuilder {
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: String(localized: "menu.app.quit", defaultValue: "Quit Itsypad"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: String(localized: "menu.app.quit", defaultValue: "Quit Notepad"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quitItem.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
         menu.addItem(quitItem)
 
@@ -84,12 +77,6 @@ class MenuBuilder {
         saveAsItem.image = NSImage(systemSymbolName: "square.and.arrow.down.on.square", accessibilityDescription: nil)
         saveAsItem.keyEquivalentModifierMask = [.command, .shift]
         menu.addItem(saveAsItem)
-
-        menu.addItem(.separator())
-
-        let closeItem = NSMenuItem(title: String(localized: "menu.file.close_tab", defaultValue: "Close tab"), action: #selector(AppDelegate.closeTabAction), keyEquivalent: "w")
-        closeItem.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
-        menu.addItem(closeItem)
 
         let item = NSMenuItem()
         item.submenu = menu
@@ -239,12 +226,6 @@ class MenuBuilder {
         lineNumbersItem.target = target
         menu.addItem(lineNumbersItem)
 
-        let pinItem = NSMenuItem(title: String(localized: "menu.view.always_on_top", defaultValue: "Always on top"), action: #selector(AppDelegate.togglePin), keyEquivalent: "T")
-        pinItem.image = NSImage(systemSymbolName: "pin", accessibilityDescription: nil)
-        pinItem.keyEquivalentModifierMask = [.command, .shift]
-        pinItem.target = target
-        menu.addItem(pinItem)
-
         let previewItem = NSMenuItem(title: String(localized: "menu.view.toggle_preview", defaultValue: "Toggle preview"), action: #selector(AppDelegate.togglePreviewAction), keyEquivalent: "p")
         previewItem.image = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: nil)
         previewItem.keyEquivalentModifierMask = [.command, .shift]
@@ -265,6 +246,18 @@ class MenuBuilder {
         prevTabItem.keyEquivalentModifierMask = [.control, .command]
         prevTabItem.target = target
         menu.addItem(prevTabItem)
+
+        let moveTabLeftItem = NSMenuItem(title: String(localized: "menu.view.move_tab_left", defaultValue: "Move tab left"), action: #selector(AppDelegate.moveTabLeftAction), keyEquivalent: "j")
+        moveTabLeftItem.image = NSImage(systemSymbolName: "arrow.left.to.line", accessibilityDescription: nil)
+        moveTabLeftItem.keyEquivalentModifierMask = [.option, .command]
+        moveTabLeftItem.target = target
+        menu.addItem(moveTabLeftItem)
+
+        let moveTabRightItem = NSMenuItem(title: String(localized: "menu.view.move_tab_right", defaultValue: "Move tab right"), action: #selector(AppDelegate.moveTabRightAction), keyEquivalent: "l")
+        moveTabRightItem.image = NSImage(systemSymbolName: "arrow.right.to.line", accessibilityDescription: nil)
+        moveTabRightItem.keyEquivalentModifierMask = [.option, .command]
+        moveTabRightItem.target = target
+        menu.addItem(moveTabRightItem)
 
         // Move focus between split panes: ⌃⌘I (above) / ⌃⌘K (below).
         let focusPaneUpItem = NSMenuItem(title: String(localized: "menu.view.focus_pane_up", defaultValue: "Focus pane above"), action: #selector(AppDelegate.focusPaneUpAction), keyEquivalent: "i")
@@ -313,7 +306,7 @@ class MenuBuilder {
     func buildHelpMenuItem() -> NSMenuItem {
         let menu = NSMenu(title: String(localized: "menu.help", defaultValue: "Help"))
 
-        let websiteItem = NSMenuItem(title: String(localized: "menu.help.website", defaultValue: "Itsypad website"), action: #selector(AppDelegate.openHelpURL(_:)), keyEquivalent: "")
+        let websiteItem = NSMenuItem(title: String(localized: "menu.help.website", defaultValue: "Notepad website"), action: #selector(AppDelegate.openHelpURL(_:)), keyEquivalent: "")
         websiteItem.image = NSImage(systemSymbolName: "globe", accessibilityDescription: nil)
         websiteItem.representedObject = githubURL
         websiteItem.target = target

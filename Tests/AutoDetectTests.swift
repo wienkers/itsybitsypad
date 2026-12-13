@@ -1,5 +1,5 @@
 import XCTest
-@testable import ItsypadCore
+@testable import NotepadCore
 
 final class AutoDetectTests: XCTestCase {
     private let detector = LanguageDetector.shared
@@ -36,7 +36,7 @@ final class AutoDetectTests: XCTestCase {
     }
 
     func testAutoDetectSwift() {
-        let code = "import SwiftUI\n\n// comment\nstruct App {\n    let name = \"Itsypad\"\n    func run() {\n        guard let x = opt else { return }\n        print(x)\n    }\n}"
+        let code = "import SwiftUI\n\n// comment\nstruct App {\n    let name = \"Notepad\"\n    func run() {\n        guard let x = opt else { return }\n        print(x)\n    }\n}"
         assertDetects(code, as: "swift")
     }
 
@@ -66,7 +66,7 @@ final class AutoDetectTests: XCTestCase {
     }
 
     func testAutoDetectJSON() {
-        let code = "{\n    \"name\": \"Itsypad\",\n    \"version\": 1,\n    \"enabled\": true,\n    \"data\": null,\n    \"features\": [\"editor\", \"clipboard\"],\n    \"settings\": {\n        \"theme\": \"dark\",\n        \"fontSize\": 14\n    }\n}"
+        let code = "{\n    \"name\": \"Notepad\",\n    \"version\": 1,\n    \"enabled\": true,\n    \"data\": null,\n    \"features\": [\"editor\", \"search\"],\n    \"settings\": {\n        \"theme\": \"dark\",\n        \"fontSize\": 14\n    }\n}"
         assertDetects(code, as: "json")
     }
 
@@ -104,7 +104,7 @@ final class AutoDetectTests: XCTestCase {
     // MARK: - Markdown content detection
 
     func testMarkdownWithHeadingDetected() {
-        let text = "# Welcome to Itsypad for iOS\n\nA tiny, fast scratchpad that lives in your pocket.\n\nHere's what you can do:\n\n– [x] Download Itsypad\n– [ ] Write notes, ideas, code snippets\n– [ ] Try Itsypad for macOS\n\nHappy writing!"
+        let text = "# Welcome to Notepad\n\nA tiny, fast scratchpad that lives in your menu bar.\n\nHere's what you can do:\n\n– [x] Download Notepad\n– [ ] Write notes, ideas, code snippets\n– [ ] Split the editor into panes\n\nHappy writing!"
         assertDetects(text, as: "markdown")
     }
 

@@ -1,6 +1,6 @@
 import XCTest
 import Bonsplit
-@testable import ItsypadCore
+@testable import NotepadCore
 
 final class MarkdownPreviewManagerTests: XCTestCase {
     private var manager: MarkdownPreviewManager!

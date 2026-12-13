@@ -4,7 +4,23 @@ import JavaScriptCore
 class MarkdownRenderer {
     static let shared = MarkdownRenderer()
 
+    static let queue = DispatchQueue(label: "Notepad.MarkdownRendering", qos: .userInitiated)
+
+    struct Style {
+        let theme: EditorTheme
+        let fontSize: Double
+        let syntaxTheme: String
+
+        init(theme: EditorTheme) {
+            self.theme = theme
+            let settings = SettingsStore.shared
+            fontSize = settings.editorFontSize
+            syntaxTheme = settings.syntaxTheme
+        }
+    }
+
     private var context: JSContext?
+    private var renderFunction: JSValue?
     private var didLoad = false
 
     private static let appBundle: Bundle = {
@@ -25,7 +41,7 @@ class MarkdownRenderer {
 
         // Load marked.min.js
         guard let markedPath = Self.appBundle.path(forResource: "marked.min", ofType: "js"),
-              let markedSrc = try? String(contentsOfFile: markedPath) else { return nil }
+              let markedSrc = try? String(contentsOfFile: markedPath, encoding: .utf8) else { return nil }
         ctx.evaluateScript(markedSrc)
 
         // Register ==highlight== extension for <mark> tags
@@ -50,76 +66,55 @@ class MarkdownRenderer {
 
         // Load highlight.min.js for code block highlighting
         if let hljsPath = Self.appBundle.path(forResource: "highlight.min", ofType: "js"),
-           let hljsSrc = try? String(contentsOfFile: hljsPath) {
+           let hljsSrc = try? String(contentsOfFile: hljsPath, encoding: .utf8) {
             ctx.evaluateScript(hljsSrc)
         }
 
+        renderFunction = ctx.evaluateScript("""
+            (function(markdown) {
+                return marked.parse(markdown).replace(
+                    /<code class="language-([^"]+)">([\\s\\S]*?)<\\/code>/g,
+                    function(match, lang, code) {
+                        var decoded = code.replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+                            .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+                        try {
+                            if (typeof hljs !== 'undefined' && hljs.getLanguage(lang)) {
+                                code = hljs.highlight(decoded, {language: lang, ignoreIllegals: true}).value;
+                            }
+                        } catch (error) {}
+                        return '<code class="hljs language-' + lang + '">' + code + '</code>';
+                    }
+                );
+            })
+            """)
         context = ctx
         return ctx
     }
 
     func render(markdown: String, theme: EditorTheme) -> String {
-        guard let ctx = ensureLoaded() else {
-            return wrapHTML(body: "<p>Failed to load markdown renderer</p>", syntaxCSS: "", theme: theme)
+        dispatchPrecondition(condition: .notOnQueue(Self.queue))
+        let style = Style(theme: theme)
+        var html = ""
+        let work = DispatchWorkItem { html = self.render(markdown: markdown, style: style) }
+        Self.queue.async(execute: work)
+        work.wait()
+        return html
+    }
+
+    func render(markdown: String, style: Style) -> String {
+        dispatchPrecondition(condition: .onQueue(Self.queue))
+        guard let context = ensureLoaded() else {
+            return wrapHTML(body: "", syntaxCSS: "", style: style)
         }
-
-        // Escape markdown for JavaScript string
-        let escaped = stripFrontmatter(markdown)
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "`", with: "\\`")
-            .replacingOccurrences(of: "$", with: "\\$")
-
-        let result = ctx.evaluateScript("marked.parse(`\(escaped)`)")
-        let html = result?.toString() ?? ""
-
-        // Load the current syntax CSS for code blocks
-        let syntaxCSS = loadSyntaxCSS(isDark: theme.isDark)
-
-        // Apply highlight.js to code blocks client-side via post-processing
-        let highlightedHTML = highlightCodeBlocks(html: html, ctx: ctx)
-
-        return wrapHTML(body: highlightedHTML, syntaxCSS: syntaxCSS, theme: theme)
+        let argument = JSValue(object: stripFrontmatter(markdown), in: context)
+        let html = renderFunction?.call(withArguments: [argument as Any])?.toString() ?? ""
+        let cssName = SyntaxThemeRegistry.cssResource(for: style.syntaxTheme, isDark: style.theme.isDark)
+        let css = HighlightJS.palette(named: cssName)?.css ?? ""
+        return wrapHTML(body: html, syntaxCSS: css, style: style)
     }
 
-    private func highlightCodeBlocks(html: String, ctx: JSContext) -> String {
-        // Use JS to parse and highlight code blocks
-        let escaped = html
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "`", with: "\\`")
-            .replacingOccurrences(of: "$", with: "\\$")
-
-        let script = """
-        (function() {
-            var div = `\(escaped)`;
-            // Match <code class="language-xxx">...</code> blocks
-            return div.replace(/<code class="language-([^"]+)">([\\s\\S]*?)<\\/code>/g, function(match, lang, code) {
-                // Decode HTML entities for highlight.js input
-                var decoded = code.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
-                try {
-                    if (typeof hljs !== 'undefined' && hljs.getLanguage(lang)) {
-                        var result = hljs.highlight(decoded, {language: lang, ignoreIllegals: true});
-                        return '<code class="hljs language-' + lang + '">' + result.value + '</code>';
-                    }
-                } catch(e) {}
-                return '<code class="hljs language-' + lang + '">' + code + '</code>';
-            });
-        })()
-        """
-
-        let result = ctx.evaluateScript(script)
-        return result?.toString() ?? html
-    }
-
-    private func loadSyntaxCSS(isDark: Bool) -> String {
-        let themeId = SettingsStore.shared.syntaxTheme
-        let cssName = SyntaxThemeRegistry.cssResource(for: themeId, isDark: isDark)
-        guard let url = Self.appBundle.url(forResource: cssName, withExtension: "css"),
-              let css = try? String(contentsOf: url) else { return "" }
-        return css
-    }
-
-    private func wrapHTML(body: String, syntaxCSS: String, theme: EditorTheme) -> String {
-        let bg = hexString(theme.background)
+    private func wrapHTML(body: String, syntaxCSS: String, style: Style) -> String {
+        let theme = style.theme
         let fg = hexString(theme.foreground)
         let linkColor = hexString(theme.linkColor)
         let codeBg = theme.isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"
@@ -135,13 +130,15 @@ class MarkdownRenderer {
         \(syntaxCSS)
 
         * { box-sizing: border-box; }
+        html, body { background: transparent; }
 
         body {
             font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
-            font-size: 14px;
+            font-size: \(style.fontSize)px;
             line-height: 1.6;
             color: \(fg);
-            background: \(bg);
+            background: transparent;
+            color-scheme: \(theme.isDark ? "dark" : "light");
             padding: 16px 24px;
             margin: 0;
             -webkit-font-smoothing: antialiased;
@@ -196,7 +193,7 @@ class MarkdownRenderer {
             margin: 1em 0;
             padding: 0.5em 1em;
             color: \(fg);
-            opacity: 0.8;
+            opacity: 0.9;
         }
 
         img {
@@ -227,7 +224,7 @@ class MarkdownRenderer {
         li { margin: 0.3em 0; }
 
         mark {
-            background: rgba(255, 230, 0, 0.35);
+            background: rgba(255, 230, 0, \(theme.isDark ? "0.25" : "0.35"));
             color: inherit;
             padding: 0.1em 0.2em;
             border-radius: 2px;
@@ -247,22 +244,18 @@ class MarkdownRenderer {
     }
 
     func stripFrontmatter(_ markdown: String) -> String {
-        guard markdown.hasPrefix("---\n") || markdown.hasPrefix("---\r\n") else {
-            return markdown
-        }
-        // Find the closing --- after the opening one
-        let searchStart = markdown.index(markdown.startIndex, offsetBy: 4)
-        guard searchStart < markdown.endIndex else { return markdown }
-        let rest = markdown[searchStart...]
-        if let closingRange = rest.range(of: "\n---\n") {
-            return String(rest[closingRange.upperBound...])
-        }
-        if let closingRange = rest.range(of: "\r\n---\r\n") {
-            return String(rest[closingRange.upperBound...])
-        }
-        // Frontmatter at end of file (no trailing content)
-        if rest.hasSuffix("\n---") || rest.hasSuffix("\r\n---") {
-            return ""
+        let text = markdown as NSString
+        let opening = text.lineRange(for: NSRange(location: 0, length: 0))
+        let openingText = text.substring(with: opening)
+        guard openingText == "---\n" || openingText == "---\r\n" else { return markdown }
+        var offset = NSMaxRange(opening)
+        while offset < text.length {
+            let line = text.lineRange(for: NSRange(location: offset, length: 0))
+            let value = text.substring(with: line)
+            offset = NSMaxRange(line)
+            if value == "---\n" || value == "---\r\n" || value == "---" {
+                return text.substring(from: offset)
+            }
         }
         return markdown
     }

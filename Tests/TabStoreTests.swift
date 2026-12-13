@@ -1,5 +1,5 @@
 import XCTest
-@testable import ItsypadCore
+@testable import NotepadCore
 
 final class TabStoreTests: XCTestCase {
     private var store: TabStore!
@@ -23,9 +23,9 @@ final class TabStoreTests: XCTestCase {
 
     func testFirstLaunchCreatesWelcomeTab() {
         XCTAssertEqual(store.tabs.count, 1)
-        XCTAssertEqual(store.tabs.first?.name, "Welcome to Itsypad")
+        XCTAssertEqual(store.tabs.first?.name, "Welcome to Notepad")
         XCTAssertEqual(store.tabs.first?.language, "markdown")
-        XCTAssertTrue(store.tabs.first?.content.contains("# Welcome to Itsypad") == true)
+        XCTAssertTrue(store.tabs.first?.content.contains("# Welcome to Notepad") == true)
         XCTAssertNotNil(store.selectedTabID)
     }
 
@@ -282,80 +282,6 @@ final class TabStoreTests: XCTestCase {
         XCTAssertFalse(result)
     }
 
-    // MARK: - Cloud sync (applyCloudTab / removeCloudTab)
-
-    func testApplyCloudTabInsertsNewTab() {
-        let initialCount = store.tabs.count
-        let record = CloudTabRecord(
-            id: UUID(),
-            name: "Cloud note",
-            content: "from cloud",
-            language: "plain",
-            languageLocked: false,
-            lastModified: Date()
-        )
-        store.applyCloudTab(record)
-
-        XCTAssertEqual(store.tabs.count, initialCount + 1)
-        XCTAssertTrue(store.tabs.contains(where: { $0.id == record.id }))
-        XCTAssertEqual(store.tabs.last?.content, "from cloud")
-    }
-
-    func testApplyCloudTabUpdatesExistingTab() {
-        let existingID = store.tabs.first!.id
-        let record = CloudTabRecord(
-            id: existingID,
-            name: "Updated",
-            content: "updated content",
-            language: "swift",
-            languageLocked: true,
-            lastModified: Date()
-        )
-        store.applyCloudTab(record)
-
-        XCTAssertEqual(store.tabs.first?.content, "updated content")
-        XCTAssertEqual(store.tabs.first?.name, "Updated")
-        XCTAssertEqual(store.tabs.first?.language, "swift")
-        XCTAssertTrue(store.tabs.first!.languageLocked)
-    }
-
-    func testApplyCloudTabSkipsOlderVersion() {
-        let existingID = store.tabs.first!.id
-        store.updateContent(id: existingID, content: "local content")
-
-        let record = CloudTabRecord(
-            id: existingID,
-            name: "Old cloud",
-            content: "old content",
-            language: "plain",
-            languageLocked: false,
-            lastModified: Date.distantPast
-        )
-        store.applyCloudTab(record)
-
-        XCTAssertEqual(store.tabs.first?.content, "local content")
-    }
-
-    func testRemoveCloudTabRemovesTab() {
-        store.addNewTab()
-        let tabToRemove = store.tabs.first!.id
-        store.removeCloudTab(id: tabToRemove)
-        XCTAssertFalse(store.tabs.contains(where: { $0.id == tabToRemove }))
-    }
-
-    func testRemoveCloudTabEnsuresAtLeastOneTab() {
-        let onlyTab = store.tabs.first!.id
-        store.removeCloudTab(id: onlyTab)
-        XCTAssertEqual(store.tabs.count, 1)
-        XCTAssertNotEqual(store.tabs.first?.id, onlyTab)
-    }
-
-    func testRemoveCloudTabIgnoresUnknownID() {
-        let initialCount = store.tabs.count
-        store.removeCloudTab(id: UUID())
-        XCTAssertEqual(store.tabs.count, initialCount)
-    }
-
     // MARK: - LayoutNode Codable
 
     func testLayoutNodePaneCodableRoundtrip() throws {
@@ -436,6 +362,39 @@ final class TabStoreTests: XCTestCase {
         } else {
             XCTFail("Expected split layout")
         }
+    }
+
+    func testRestoringLegacyLayoutPrunesClipboardOnlyBranch() throws {
+        let tab = try XCTUnwrap(store.tabs.first)
+        store.currentLayout = .split(SplitNodeData(
+            orientation: "horizontal",
+            dividerPosition: 0.35,
+            first: .pane(PaneNodeData(tabIDs: [], selectedTabID: nil)),
+            second: .pane(PaneNodeData(tabIDs: [tab.id], selectedTabID: tab.id))
+        ))
+        store.saveSession()
+
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: tempURL)) as? [String: Any])
+        var layout = try XCTUnwrap(legacy["layout"] as? [String: Any])
+        var split = try XCTUnwrap(layout["split"] as? [String: Any])
+        var children = try XCTUnwrap(split["_0"] as? [String: Any])
+        var first = try XCTUnwrap(children["first"] as? [String: Any])
+        var pane = try XCTUnwrap(first["pane"] as? [String: Any])
+        var data = try XCTUnwrap(pane["_0"] as? [String: Any])
+        data["hasClipboard"] = true
+        pane["_0"] = data
+        first["pane"] = pane
+        children["first"] = first
+        split["_0"] = children
+        layout["split"] = split
+        legacy["layout"] = layout
+        try JSONSerialization.data(withJSONObject: legacy).write(to: tempURL)
+
+        let restored = TabStore(sessionURL: tempURL)
+        let editorPane = LayoutNode.pane(PaneNodeData(tabIDs: [tab.id], selectedTabID: tab.id))
+        XCTAssertEqual(restored.savedLayout, editorPane)
+        XCTAssertEqual(restored.currentLayout, editorPane)
+        XCTAssertEqual(restored.selectedTabID, tab.id)
     }
 
     func testSessionPersistenceWithoutLayoutBackwardCompatible() {

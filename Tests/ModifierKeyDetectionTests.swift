@@ -1,6 +1,6 @@
 import XCTest
 import Carbon.HIToolbox
-@testable import ItsypadCore
+@testable import NotepadCore
 
 final class ModifierKeyDetectionTests: XCTestCase {
 

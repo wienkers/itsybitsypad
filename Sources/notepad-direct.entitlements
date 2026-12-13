@@ -14,19 +14,17 @@
     <true/>
     <key>com.apple.security.temporary-exception.files.home-relative-path.read-write</key>
     <array>
+        <string>/Library/Application Support/Notepad/</string>
+    </array>
+    <key>com.apple.security.temporary-exception.files.home-relative-path.read-only</key>
+    <array>
         <string>/Library/Application Support/Itsypad/</string>
+        <string>/Library/Containers/com.nickustinov.itsypad/Data/Library/Application Support/Itsypad/</string>
     </array>
-    <key>com.apple.developer.ubiquity-kvstore-identifier</key>
-    <string>$(TeamIdentifierPrefix)$(CFBundleIdentifier)</string>
-    <key>com.apple.developer.icloud-container-identifiers</key>
+    <key>com.apple.security.temporary-exception.shared-preference.read-only</key>
     <array>
-        <string>iCloud.com.nickustinov.itsypad</string>
-    </array>
-    <key>com.apple.developer.icloud-container-environment</key>
-    <string>Production</string>
-    <key>com.apple.developer.icloud-services</key>
-    <array>
-        <string>CloudKit</string>
+        <string>com.wienkers.itsypad</string>
+        <string>com.nickustinov.itsypad</string>
     </array>
 </dict>
 </plist>

@@ -1,11 +1,11 @@
 import XCTest
-@testable import ItsypadCore
+@testable import NotepadCore
 
 final class HighlightJSTests: XCTestCase {
-    private static let hljs: HighlightJS = {
+    private static let hljs: HighlightJS? = {
+        guard let palette = HighlightJS.palette(named: "notepad-dark.min") else { return nil }
         let h = HighlightJS()
-        let loaded = h.loadTheme(named: "itsypad-dark.min")
-        assert(loaded, "Failed to load itsypad-dark theme")
+        h.setPalette(palette)
         return h
     }()
 
@@ -22,7 +22,6 @@ final class HighlightJSTests: XCTestCase {
     private static let string_   = "#ffd866"
     private static let number_   = "#ab9df2"
     private static let literal   = "#ab9df2"
-    private static let comment   = "#727072"
     private static let meta      = "#ff6188"
     private static let params    = "#fc9867"
     private static let attr      = "#a9dc76"
@@ -41,14 +40,14 @@ final class HighlightJSTests: XCTestCase {
         let hlLang = detector.highlightrLanguage(for: detected.lang)
         XCTAssertNotNil(hlLang, "highlightrLanguage returned nil for \(detected.lang)", file: file, line: line)
 
-        let result = Self.hljs.highlight(code, as: hlLang ?? detected.lang)
+        let result = Self.hljs?.highlight(code, as: hlLang ?? detected.lang)
         XCTAssertNotNil(result, "highlight returned nil for \(hlLang ?? detected.lang)", file: file, line: line)
         return result ?? NSAttributedString()
     }
 
     /// Highlight with explicit language (for languages without content-based detection).
     private func highlight(_ code: String, as language: String) -> NSAttributedString {
-        let result = Self.hljs.highlight(code, as: language)
+        let result = Self.hljs?.highlight(code, as: language)
         XCTAssertNotNil(result, "highlight returned nil for \(language)")
         return result ?? NSAttributedString()
     }
@@ -60,7 +59,23 @@ final class HighlightJSTests: XCTestCase {
             return nil
         }
         let nsRange = NSRange(range, in: plainText)
-        return attrStr.attributes(at: nsRange.location, effectiveRange: nil)[.foregroundColor] as? NSColor
+        let color = attrStr.attribute(.foregroundColor, at: nsRange.location, effectiveRange: nil) as? NSColor
+        XCTAssertNotNil(color, "Missing foreground color for \"\(token)\"", file: file, line: line)
+        return color
+    }
+
+    private func assertComment(_ token: String, in result: NSAttributedString,
+                               file: StaticString = #file, line: UInt = #line) {
+        guard let hljs = Self.hljs,
+              let color = foregroundColor(in: result, at: token, file: file, line: line),
+              let rgb = color.usingColorSpace(.sRGB) else { return }
+
+        XCTAssertGreaterThanOrEqual(try contrastRatio(color, against: hljs.backgroundColor), 4.5,
+                                    file: file, line: line)
+        // The dark comment tint is near neutral, with equal red and blue and slightly less green.
+        XCTAssertEqual(rgb.redComponent, rgb.blueComponent, accuracy: 0.002, file: file, line: line)
+        XCTAssertGreaterThan(rgb.redComponent, rgb.greenComponent, file: file, line: line)
+        XCTAssertLessThan(rgb.redComponent - rgb.greenComponent, 0.02, file: file, line: line)
     }
 
     private func assertToken(_ token: String, in attrStr: NSAttributedString, hasColor hex: String, file: StaticString = #file, line: UInt = #line) {
@@ -119,7 +134,7 @@ final class HighlightJSTests: XCTestCase {
         let result = detectAndHighlight(code, expected: "python")
 
         assertToken("import", in: result, hasColor: Self.keyword)
-        assertToken("# comment", in: result, hasColor: Self.comment)
+        assertComment("# comment", in: result)
         assertToken("def", in: result, hasColor: Self.keyword)
         assertToken("greet", in: result, hasColor: Self.function_)
         assertToken("name", in: result, hasColor: Self.params)
@@ -132,7 +147,7 @@ final class HighlightJSTests: XCTestCase {
         let code = "// comment\nconst x = 42;\nfunction greet(name) {\n    return `Hello ${name}`;\n}\nconsole.log(greet('world'));"
         let result = detectAndHighlight(code, expected: "javascript")
 
-        assertToken("// comment", in: result, hasColor: Self.comment)
+        assertComment("// comment", in: result)
         assertToken("const", in: result, hasColor: Self.keyword)
         assertToken("42", in: result, hasColor: Self.number_)
         assertToken("function", in: result, hasColor: Self.keyword)
@@ -140,13 +155,13 @@ final class HighlightJSTests: XCTestCase {
     }
 
     func testSwift() {
-        let code = "import SwiftUI\n\n// comment\nstruct App {\n    let name = \"Itsypad\"\n    func run() {\n        guard let x = opt else { return }\n        print(x)\n    }\n}"
+        let code = "import SwiftUI\n\n// comment\nstruct App {\n    let name = \"Notepad\"\n    func run() {\n        guard let x = opt else { return }\n        print(x)\n    }\n}"
         let result = detectAndHighlight(code, expected: "swift")
 
-        assertToken("// comment", in: result, hasColor: Self.comment)
+        assertComment("// comment", in: result)
         assertToken("struct", in: result, hasColor: Self.keyword)
         assertToken("let", in: result, hasColor: Self.keyword)
-        assertToken("\"Itsypad\"", in: result, hasColor: Self.string_)
+        assertToken("\"Notepad\"", in: result, hasColor: Self.string_)
         assertToken("func", in: result, hasColor: Self.keyword)
         assertToken("guard", in: result, hasColor: Self.keyword)
     }
@@ -177,7 +192,7 @@ final class HighlightJSTests: XCTestCase {
         let code = "use std::collections::HashMap;\n\n// comment\nfn main() {\n    let mut x = 42;\n    println!(\"value: {}\", x);\n}"
         let result = detectAndHighlight(code, expected: "rust")
 
-        assertToken("// comment", in: result, hasColor: Self.comment)
+        assertComment("// comment", in: result)
         assertToken("fn", in: result, hasColor: Self.keyword)
         assertToken("let", in: result, hasColor: Self.keyword)
         assertToken("mut", in: result, hasColor: Self.keyword)
@@ -188,7 +203,7 @@ final class HighlightJSTests: XCTestCase {
         let code = "#include <stdio.h>\n\n// comment\nint main() {\n    printf(\"hello %d\", 42);\n    return 0;\n}"
         let result = detectAndHighlight(code, expected: "cpp")
 
-        assertToken("// comment", in: result, hasColor: Self.comment)
+        assertComment("// comment", in: result)
         assertToken("\"hello %d\"", in: result, hasColor: Self.string_)
         assertToken("42", in: result, hasColor: Self.number_)
         assertToken("0", in: result, hasColor: Self.number_)
@@ -198,7 +213,7 @@ final class HighlightJSTests: XCTestCase {
         let code = "#include <iostream>\n\n// comment\nclass Greeter {\npublic:\n    auto greet() {\n        std::cout << \"hello\" << 42;\n    }\n};"
         let result = detectAndHighlight(code, expected: "cpp")
 
-        assertToken("// comment", in: result, hasColor: Self.comment)
+        assertComment("// comment", in: result)
         assertToken("class", in: result, hasColor: Self.keyword)
         assertToken("Greeter", in: result, hasColor: Self.class_)
         assertToken("auto", in: result, hasColor: Self.keyword)
@@ -210,17 +225,17 @@ final class HighlightJSTests: XCTestCase {
         let code = "#!/bin/bash\n# comment\nNAME=\"World\"\necho \"Hello $NAME\"\nx=42"
         let result = detectAndHighlight(code, expected: "bash")
 
-        assertToken("# comment", in: result, hasColor: Self.comment)
+        assertComment("# comment", in: result)
         assertToken("echo", in: result, hasColor: Self.builtIn)
         assertToken("\"Hello ", in: result, hasColor: Self.string_)
     }
 
     func testJSON() {
-        let code = "{\n    \"name\": \"Itsypad\",\n    \"version\": 1,\n    \"enabled\": true,\n    \"data\": null,\n    \"features\": [\"editor\", \"clipboard\"],\n    \"settings\": {\n        \"theme\": \"dark\",\n        \"fontSize\": 14\n    }\n}"
+        let code = "{\n    \"name\": \"Notepad\",\n    \"version\": 1,\n    \"enabled\": true,\n    \"data\": null,\n    \"features\": [\"editor\", \"search\"],\n    \"settings\": {\n        \"theme\": \"dark\",\n        \"fontSize\": 14\n    }\n}"
         let result = detectAndHighlight(code, expected: "json")
 
         assertToken("\"name\"", in: result, hasColor: Self.attr)
-        assertToken("\"Itsypad\"", in: result, hasColor: Self.string_)
+        assertToken("\"Notepad\"", in: result, hasColor: Self.string_)
         assertToken("1", in: result, hasColor: Self.number_)
         assertToken("true", in: result, hasColor: Self.keyword)
         assertToken("null", in: result, hasColor: Self.keyword)
@@ -253,7 +268,7 @@ final class HighlightJSTests: XCTestCase {
         let code = "// comment\npublic class Main {\n    @Override\n    public void run() {\n        System.out.println(\"hello\");\n        int x = 42;\n    }\n}"
         let result = highlight(code, as: "java")
 
-        assertToken("// comment", in: result, hasColor: Self.comment)
+        assertComment("// comment", in: result)
         assertToken("public", in: result, hasColor: Self.keyword)
         assertToken("class", in: result, hasColor: Self.keyword)
         assertToken("Main", in: result, hasColor: Self.class_)
@@ -265,7 +280,7 @@ final class HighlightJSTests: XCTestCase {
         let code = "# comment\ndef greet(name)\n    puts \"Hello #{name}\"\n    x = 42\nend"
         let result = highlight(code, as: "ruby")
 
-        assertToken("# comment", in: result, hasColor: Self.comment)
+        assertComment("# comment", in: result)
         assertToken("def", in: result, hasColor: Self.keyword)
         assertToken("greet", in: result, hasColor: Self.function_)
         assertToken("42", in: result, hasColor: Self.number_)
@@ -293,10 +308,10 @@ final class HighlightJSTests: XCTestCase {
     }
 
     func testYAML() {
-        let code = "# comment\nname: Itsypad\nversion: 1.0\nenabled: true"
+        let code = "# comment\nname: Notepad\nversion: 1.0\nenabled: true"
         let result = highlight(code, as: "yaml")
 
-        assertToken("# comment", in: result, hasColor: Self.comment)
+        assertComment("# comment", in: result)
         assertToken("name", in: result, hasColor: Self.attr)
         assertToken("true", in: result, hasColor: Self.literal)
     }
@@ -305,7 +320,7 @@ final class HighlightJSTests: XCTestCase {
         let code = "// comment\nfun greet(name: String): String {\n    val x = 42\n    return \"Hello $name\"\n}\nclass App"
         let result = highlight(code, as: "kotlin")
 
-        assertToken("// comment", in: result, hasColor: Self.comment)
+        assertComment("// comment", in: result)
         assertToken("fun", in: result, hasColor: Self.keyword)
         assertToken("greet", in: result, hasColor: Self.function_)
         assertToken("val", in: result, hasColor: Self.keyword)

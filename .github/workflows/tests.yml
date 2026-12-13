@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,5 +19,5 @@ jobs:
         run: xcodegen generate
       - name: Run tests
         run: >
-          xcodebuild test -scheme itsypad -destination 'platform=macOS' -quiet
+          xcodebuild test -scheme Notepad -destination 'platform=macOS' -quiet
           CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO

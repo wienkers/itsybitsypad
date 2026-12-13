@@ -1,11 +1,10 @@
 import Foundation
 import AppKit
 import QuartzCore
-import CoreVideo
 
 /// Animates split view divider positions with display-synced updates and pixel-perfect positioning
 @MainActor
-final class SplitAnimator {
+final class SplitAnimator: NSObject {
 
     // MARK: - Types
 
@@ -20,7 +19,7 @@ final class SplitAnimator {
 
     // MARK: - Properties
 
-    private var displayLink: CVDisplayLink?
+    private var displayLink: CADisplayLink?
     private var animations: [UUID: Animation] = [:]
 
     /// Shared animator instance
@@ -28,37 +27,26 @@ final class SplitAnimator {
 
     /// Animation duration in seconds
     nonisolated static let animationDuration: CFTimeInterval = 0.16
+
     // MARK: - Initialization
 
-    private init() {
-        setupDisplayLink()
-    }
-
-    deinit {
-        if let displayLink, CVDisplayLinkIsRunning(displayLink) {
-            CVDisplayLinkStop(displayLink)
-        }
+    private override init() {
+        super.init()
     }
 
     // MARK: - Display Link
 
-    private func setupDisplayLink() {
-        var link: CVDisplayLink?
-        CVDisplayLinkCreateWithActiveCGDisplays(&link)
-        guard let link else { return }
-
-        let callback: CVDisplayLinkOutputCallback = { _, _, _, _, _, context in
-            let animator = Unmanaged<SplitAnimator>.fromOpaque(context!).takeUnretainedValue()
-            DispatchQueue.main.async {
-                Task { @MainActor in
-                    animator.tick()
-                }
-            }
-            return kCVReturnSuccess
+    private func startDisplayLinkIfNeeded(for view: NSView) {
+        if displayLink == nil {
+            let link = view.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
         }
+        displayLink?.isPaused = false
+    }
 
-        CVDisplayLinkSetOutputCallback(link, callback, Unmanaged.passUnretained(self).toOpaque())
-        displayLink = link
+    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+        tick()
     }
 
     // MARK: - Animation Control
@@ -86,9 +74,7 @@ final class SplitAnimator {
             onComplete: onComplete
         )
 
-        if let displayLink, !CVDisplayLinkIsRunning(displayLink) {
-            CVDisplayLinkStart(displayLink)
-        }
+        startDisplayLinkIfNeeded(for: splitView)
 
         return id
     }
@@ -133,8 +119,9 @@ final class SplitAnimator {
     }
 
     private func stopIfNeeded() {
-        if animations.isEmpty, let displayLink, CVDisplayLinkIsRunning(displayLink) {
-            CVDisplayLinkStop(displayLink)
+        if animations.isEmpty {
+            displayLink?.invalidate()
+            displayLink = nil
         }
     }
 }

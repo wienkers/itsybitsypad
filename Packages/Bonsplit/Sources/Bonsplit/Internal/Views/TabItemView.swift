@@ -1,214 +1,309 @@
-import SwiftUI
 import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
 
-/// Individual tab view with icon, title, close button, and dirty indicator
 struct TabItemView: View {
     let tab: TabItem
     let isSelected: Bool
-    var isFocused: Bool = true
+    let isFocused: Bool
+    let isWindowKey: Bool
+    let appearance: BonsplitConfiguration.Appearance
     let onSelect: () -> Void
-    let onClose: () -> Void
-    var contextMenuItems: () -> [TabContextMenuItem] = { [] }
+    let onClose: (() -> Void)?
+    let contextMenuItems: () -> [TabContextMenuItem]
+    var beginTabDrag: (() -> Data?)? = nil
+    var endTabDrag: (() -> Void)? = nil
 
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var isHovered = false
     @State private var isCloseHovered = false
 
+    private var isActive: Bool { isSelected && isFocused && isWindowKey }
+
+    private var titleColor: Color {
+        guard isSelected && isFocused else { return TabBarColors.inactiveText }
+        return isActive ? TabBarColors.activeText : Color.primary.opacity(0.76)
+    }
+
+    private var glass: Glass {
+        if isActive { return .regular.tint(TabBarColors.silverActiveTint(for: colorScheme)) }
+        if isSelected {
+            return .regular.tint(TabBarColors.silverPassiveTint(for: colorScheme))
+        }
+        return .identity
+    }
+
+    var dirtyDotFill: Color {
+        Color.primary.opacity(isActive ? 0.58 : (isSelected && isFocused ? 0.48 : 0.44))
+    }
+
     var body: some View {
         HStack(spacing: TabBarMetrics.contentSpacing) {
-            // Icon
             if let iconName = tab.icon {
                 TabIconView(name: iconName, size: TabBarMetrics.iconSize)
-                    .foregroundStyle(isSelected ? TabBarColors.activeText : TabBarColors.inactiveText)
             }
 
-            // Title
             Text(tab.title)
-                .font(.system(size: TabBarMetrics.titleFontSize))
+                .font(.system(size: TabBarMetrics.titleFontSize, weight: .semibold))
                 .lineLimit(1)
-                .foregroundStyle(isSelected ? TabBarColors.activeText : TabBarColors.inactiveText)
+                .truncationMode(.tail)
+                .hidden()
+                .overlay(alignment: .center) {
+                    Text(tab.title)
+                        .font(.system(
+                            size: TabBarMetrics.titleFontSize,
+                            weight: isSelected && isFocused ? .semibold : .regular
+                        ))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
 
-            Spacer(minLength: 4)
-
-            // Close button or dirty indicator
-            if tab.isClosable {
-                closeOrDirtyIndicator
+            if onClose != nil {
+                Spacer(minLength: 2)
+                closeGlyph
             }
         }
+        .foregroundStyle(titleColor)
         .padding(.horizontal, TabBarMetrics.tabHorizontalPadding)
-        .offset(y: isSelected ? 0.5 : 0)
         .frame(
-            minWidth: tab.isPinned ? nil : TabBarMetrics.tabMinWidth,
-            maxWidth: tab.isPinned ? nil : TabBarMetrics.tabMaxWidth,
-            minHeight: TabBarMetrics.tabHeight,
-            maxHeight: TabBarMetrics.tabHeight
+            minWidth: tab.isPinned ? nil : appearance.tabMinWidth,
+            maxWidth: tab.isPinned ? nil : appearance.tabMaxWidth
         )
+        .frame(height: TabBarMetrics.tabHeight)
         .fixedSize(horizontal: tab.isPinned, vertical: false)
-        .padding(.bottom, isSelected ? 1 : 0)
-        .background(tabBackground)
-        .contentShape(Rectangle())
+        .background {
+            if isHovered && !isSelected {
+                Capsule().fill(TabBarColors.hoverFill(for: colorScheme, reduceTransparency: reduceTransparency))
+            }
+        }
+        .glassEffect(glass, in: Capsule())
         .overlay {
-            if tab.isClosable {
-                MiddleClickOverlay { onClose() }
+            if isActive {
+                Capsule().strokeBorder(TabBarColors.silverActiveRim(for: colorScheme), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            } else if isSelected {
+                Capsule().strokeBorder(TabBarColors.silverPassiveRim(for: colorScheme), lineWidth: 0.5)
+                    .allowsHitTesting(false)
             }
         }
-        .onTapGesture {
-            onSelect()
-        }
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: TabBarMetrics.hoverDuration)) {
-                isHovered = hovering
+        .overlay(alignment: .leading) {
+            if tab.isDirty {
+                Circle()
+                    .fill(dirtyDotFill)
+                    .frame(width: 4, height: 4)
+                    .padding(.leading, 5)
+                    .allowsHitTesting(false)
             }
         }
-        .contextMenu {
-            let items = contextMenuItems()
-            if !items.isEmpty {
-                ForEach(items) { item in
-                    switch item.kind {
-                    case .separator:
-                        Divider()
-                    case .info:
-                        Button {} label: {
-                            if let icon = item.icon {
-                                Label(item.title, systemImage: icon)
-                            } else {
-                                Text(item.title)
-                            }
-                        }
-                        .disabled(true)
-                    case .action:
-                        Button {
-                            item.action()
-                        } label: {
-                            if let icon = item.icon {
-                                Label(item.title, systemImage: icon)
-                            } else if item.isChecked == true {
-                                Label(item.title, systemImage: "checkmark")
-                            } else {
-                                Text(item.title)
-                            }
-                        }
-                        .disabled(!item.isEnabled)
+        .animation(nil, value: tab.title)
+        .overlay {
+            TabMouseSurface(
+                tab: tab,
+                layoutDirection: layoutDirection,
+                appearance: appearance,
+                colorScheme: colorScheme,
+                onSelect: onSelect,
+                onClose: onClose,
+                onHover: { hovered, closeHovered in
+                    withAnimation(.easeInOut(duration: TabBarMetrics.hoverDuration)) {
+                        isHovered = hovered
+                        isCloseHovered = closeHovered
                     }
-                }
-            }
+                },
+                contextMenuItems: contextMenuItems,
+                beginTabDrag: beginTabDrag,
+                endTabDrag: endTabDrag
+            )
+            .accessibilityHidden(true)
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(tab.title)
-        .accessibilityValue(tab.isDirty ? "Modified" : "")
+        .accessibilityValue(tab.isDirty ? String(localized: "tab.state.modified", defaultValue: "Modified") : "")
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { onSelect() }
+        .accessibilityActions {
+            if let onClose {
+                Button(String(localized: "tab.action.close", defaultValue: "Close tab"), action: onClose)
+            }
+        }
     }
 
-    // MARK: - Tab Background
+    private var closeGlyph: some View {
+        Image(systemName: "xmark")
+            .font(.system(size: TabBarMetrics.closeIconSize, weight: .semibold))
+            .foregroundStyle(isCloseHovered ? TabBarColors.activeText : TabBarColors.inactiveText)
+            .frame(width: TabBarMetrics.closeButtonSize, height: TabBarMetrics.closeButtonSize)
+            .background(Circle().fill(.primary.opacity(isCloseHovered ? 0.10 : 0)))
+            .opacity(isHovered ? 1 : 0)
+    }
+}
 
-    @ViewBuilder
-    private var tabBackground: some View {
-        ZStack(alignment: .top) {
-            // Background fill
-            if isSelected {
-                Rectangle()
-                    .fill(TabBarColors.activeTabBackground)
-            } else if isHovered {
-                Rectangle()
-                    .fill(TabBarColors.hoveredTabBackground)
+/// Leaves scroll handling to the enclosing scroll view and receives clicks and drags
+/// through AppKit hit testing. No tab installs an event monitor.
+private struct TabMouseSurface: NSViewRepresentable {
+    let tab: TabItem
+    let layoutDirection: LayoutDirection
+    let appearance: BonsplitConfiguration.Appearance
+    let colorScheme: ColorScheme
+    let onSelect: () -> Void
+    let onClose: (() -> Void)?
+    let onHover: (Bool, Bool) -> Void
+    let contextMenuItems: () -> [TabContextMenuItem]
+    let beginTabDrag: (() -> Data?)?
+    let endTabDrag: (() -> Void)?
+
+    func makeNSView(context: Context) -> MouseView { MouseView() }
+
+    func updateNSView(_ view: MouseView, context: Context) {
+        view.surface = self
+    }
+
+    final class MouseView: NSView, NSDraggingSource {
+        var surface: TabMouseSurface?
+        private var tracking: NSTrackingArea?
+        private var wasHovered = false
+        private var wasCloseHovered = false
+        private var mouseDownEvent: NSEvent?
+        private var pressedClose = false
+        private var finishDrag: (() -> Void)?
+
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let tracking { removeTrackingArea(tracking) }
+            let area = NSTrackingArea(
+                rect: .zero,
+                options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect, .enabledDuringMouseDrag],
+                owner: self
+            )
+            addTrackingArea(area)
+            tracking = area
+        }
+
+        override func mouseEntered(with event: NSEvent) { updateHover(event) }
+        override func mouseMoved(with event: NSEvent) { updateHover(event) }
+        override func mouseExited(with event: NSEvent) { setHover(false, close: false) }
+
+        private var hitRect: NSRect { bounds.intersection(visibleRect) }
+
+        private func updateHover(_ event: NSEvent) {
+            let point = convert(event.locationInWindow, from: nil)
+            setHover(hitRect.contains(point), close: closeHit(at: point))
+        }
+
+        private func setHover(_ hover: Bool, close: Bool) {
+            guard hover != wasHovered || close != wasCloseHovered else { return }
+            wasHovered = hover
+            wasCloseHovered = close
+            surface?.onHover(hover, close)
+        }
+
+        private func closeHit(at point: NSPoint) -> Bool {
+            guard let surface, surface.onClose != nil, hitRect.contains(point) else { return false }
+            let padding = TabBarMetrics.tabHorizontalPadding
+            let size = TabBarMetrics.closeButtonSize
+            let x = surface.layoutDirection == .leftToRight
+                ? bounds.maxX - padding - size : bounds.minX + padding
+            return CGRect(x: x, y: bounds.midY - size / 2, width: size, height: size).contains(point)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            if event.modifierFlags.contains(.control), let menu = menu(for: event) {
+                NSMenu.popUpContextMenu(menu, with: event, for: self)
+                return
+            }
+            pressedClose = wasHovered && closeHit(at: convert(event.locationInWindow, from: nil))
+            mouseDownEvent = event
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard mouseDownEvent != nil else { return }
+            mouseDownEvent = nil
+            let point = convert(event.locationInWindow, from: nil)
+            guard hitRect.contains(point) else { return }
+            if pressedClose {
+                if closeHit(at: point) { surface?.onClose?() }
             } else {
-                Color.clear
-            }
-
-            // Top accent indicator for selected tab
-            if isSelected {
-                Rectangle()
-                    .fill(Color.accentColor)
-                    .frame(height: TabBarMetrics.activeIndicatorHeight)
-                    .saturation(isFocused ? 1.0 : 0)
-            }
-
-            // Right border separator
-            HStack {
-                Spacer()
-                Rectangle()
-                    .fill(TabBarColors.separator)
-                    .frame(width: 1)
+                surface?.onSelect()
             }
         }
-    }
 
-    // MARK: - Close Button / Dirty Indicator
+        override func otherMouseUp(with event: NSEvent) {
+            if event.buttonNumber == 2, let close = surface?.onClose,
+               hitRect.contains(convert(event.locationInWindow, from: nil)) {
+                close()
+            } else {
+                super.otherMouseUp(with: event)
+            }
+        }
 
-    @ViewBuilder
-    private var closeOrDirtyIndicator: some View {
-        ZStack {
-            // Dirty indicator removed: autosave keeps every tab saved, so the dot was
-            // never accurate. The slot keeps its fixed size (below) for the close button.
+        override func mouseDragged(with event: NSEvent) {
+            guard let mouseDownEvent, let surface, !pressedClose else { return }
+            let dx = abs(event.locationInWindow.x - mouseDownEvent.locationInWindow.x)
+            let dy = abs(event.locationInWindow.y - mouseDownEvent.locationInWindow.y)
+            guard hypot(dx, dy) > 4 else { return }
 
-            // Close button (shown on hover)
-            if isHovered || isCloseHovered {
-                Button {
-                    onClose()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: TabBarMetrics.closeIconSize, weight: .semibold))
-                        .foregroundStyle(isCloseHovered ? TabBarColors.activeText : TabBarColors.inactiveText)
-                        .frame(width: TabBarMetrics.closeButtonSize, height: TabBarMetrics.closeButtonSize)
-                        .background(
-                            Circle()
-                                .fill(isCloseHovered ? TabBarColors.hoveredTabBackground : .clear)
-                        )
+            self.mouseDownEvent = nil
+            guard dy <= 1.4 * dx, let transfer = surface.beginTabDrag?() else {
+                window?.performDrag(with: mouseDownEvent)
+                return
+            }
+
+            let pasteboardItem = NSPasteboardItem()
+            pasteboardItem.setData(transfer, forType: NSPasteboard.PasteboardType(UTType.tabTransfer.identifier))
+            let item = NSDraggingItem(pasteboardWriter: pasteboardItem)
+            let preview = ImageRenderer(content: TabDragPreview(tab: surface.tab, appearance: surface.appearance)
+                .environment(\.colorScheme, surface.colorScheme)).nsImage
+            let size = preview?.size ?? bounds.size
+            let point = convert(event.locationInWindow, from: nil)
+            item.setDraggingFrame(
+                CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2,
+                       width: size.width, height: size.height),
+                contents: preview
+            )
+            finishDrag = surface.endTabDrag
+            beginDraggingSession(with: [item], event: event, source: self)
+        }
+
+        func draggingSession(
+            _ session: NSDraggingSession,
+            sourceOperationMaskFor context: NSDraggingContext
+        ) -> NSDragOperation {
+            context == .withinApplication ? .move : []
+        }
+
+        func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+            finishDrag?()
+            finishDrag = nil
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            guard let items = surface?.contextMenuItems(), !items.isEmpty else { return nil }
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            for item in items {
+                if item.kind == .separator {
+                    menu.addItem(.separator())
+                    continue
                 }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    isCloseHovered = hovering
-                }
+
+                let row = NSMenuItem(title: item.title, action: #selector(performMenuAction(_:)), keyEquivalent: "")
+                row.target = self
+                row.representedObject = item.action
+                row.isEnabled = item.isEnabled
+                row.state = item.isChecked == true ? .on : .off
+                row.image = item.icon.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+                menu.addItem(row)
             }
+            return menu
         }
-        .frame(width: TabBarMetrics.closeButtonSize, height: TabBarMetrics.closeButtonSize)
-        .animation(.easeInOut(duration: TabBarMetrics.hoverDuration), value: isHovered)
-        .animation(.easeInOut(duration: TabBarMetrics.hoverDuration), value: isCloseHovered)
-    }
-}
 
-// MARK: - Middle-click overlay
-
-private struct MiddleClickOverlay: NSViewRepresentable {
-    let action: () -> Void
-
-    func makeNSView(context: Context) -> MiddleClickNSView {
-        let view = MiddleClickNSView()
-        view.action = action
-        return view
-    }
-
-    func updateNSView(_ nsView: MiddleClickNSView, context: Context) {
-        nsView.action = action
-    }
-}
-
-
-private class MiddleClickNSView: NSView {
-    var action: (() -> Void)?
-    private var monitor: Any?
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if window != nil, monitor == nil {
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .otherMouseUp) { [weak self] event in
-                guard let self, event.buttonNumber == 2,
-                      self.window != nil else { return event }
-                let point = self.convert(event.locationInWindow, from: nil)
-                guard self.bounds.contains(point) else { return event }
-                self.action?()
-                return nil
-            }
-        } else if window == nil, let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
+        @objc private func performMenuAction(_ sender: NSMenuItem) {
+            (sender.representedObject as? () -> Void)?()
         }
-    }
-
-    deinit {
-        if let monitor { NSEvent.removeMonitor(monitor) }
     }
 }

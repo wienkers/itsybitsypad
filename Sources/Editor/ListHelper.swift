@@ -37,7 +37,7 @@ enum ListHelper {
     )
 
     private static let orderedRegex = try! NSRegularExpression(
-        pattern: "^([ \\t]*)(\\d+)\\. ",
+        pattern: "^([ \\t]*)([0-9]+)\\. ",
         options: .anchorsMatchLines
     )
 
@@ -61,7 +61,7 @@ enum ListHelper {
                     indent: indent,
                     prefix: prefix,
                     kind: kind,
-                    contentStart: indent.count + prefix.count
+                    contentStart: indent.utf16.count + prefix.utf16.count
                 )
             } else {
                 let prefix = "\(marker) "
@@ -69,7 +69,7 @@ enum ListHelper {
                     indent: indent,
                     prefix: prefix,
                     kind: .bullet(marker),
-                    contentStart: indent.count + prefix.count
+                    contentStart: indent.utf16.count + prefix.utf16.count
                 )
             }
         }
@@ -109,7 +109,7 @@ enum ListHelper {
     // MARK: - Empty item check
 
     static func isEmptyItem(_ line: String, match: ListMatch) -> Bool {
-        line.count <= match.contentStart
+        line.utf16.count <= match.contentStart
     }
 
     // MARK: - Toggle checkbox
@@ -146,18 +146,16 @@ enum ListHelper {
             return indent + "- [ ] " + content
         }
 
+        let content = (line as NSString).substring(from: min(match.contentStart, (line as NSString).length))
         switch match.kind {
         case .unchecked, .checked:
             // Checklist → plain (remove indent + prefix)
-            let content = String(line.dropFirst(match.contentStart))
             return match.indent + content
         case .bullet:
             // Bullet → checklist
-            let content = String(line.dropFirst(match.contentStart))
             return match.indent + "- [ ] " + content
         case .ordered:
             // Ordered → checklist
-            let content = String(line.dropFirst(match.contentStart))
             return match.indent + "- [ ] " + content
         }
     }
@@ -170,60 +168,44 @@ enum ListHelper {
         direction: MoveDirection
     ) -> (newText: String, newSelection: NSRange)? {
         let ns = text as NSString
-        let totalLength = ns.length
+        guard let edit = lineMove(in: ns, lineRange: lineRange, direction: direction) else { return nil }
+        return (ns.replacingCharacters(in: edit.range, with: edit.replacement), edit.selection)
+    }
 
+    static func lineMove(
+        in text: NSString, lineRange: NSRange, direction: MoveDirection
+    ) -> (range: NSRange, replacement: String, selection: NSRange)? {
+        let first: NSRange
+        let second: NSRange
         switch direction {
         case .down:
-            let lineEnd = lineRange.location + lineRange.length
-            guard lineEnd < totalLength else { return nil }
-            let nextLineRange = ns.lineRange(for: NSRange(location: lineEnd, length: 0))
-
-            var currentLine = ns.substring(with: lineRange)
-            var nextLine = ns.substring(with: nextLineRange)
-
-            // Handle swapping when next line has no trailing newline (last line)
-            if !nextLine.hasSuffix("\n") && currentLine.hasSuffix("\n") {
-                currentLine = String(currentLine.dropLast())
-                nextLine = nextLine + "\n"
-            }
-
-            let combined = nextLine + currentLine
-            let replaceRange = NSRange(
-                location: lineRange.location,
-                length: lineRange.length + nextLineRange.length
-            )
-            var result = ns.replacingCharacters(in: replaceRange, with: combined)
-            // Trim if we added a trailing newline that wasn't there before
-            if !text.hasSuffix("\n") && result.hasSuffix("\n") {
-                result = String(result.dropLast())
-            }
-            let newLocation = lineRange.location + nextLine.count
-            return (result, NSRange(location: newLocation, length: lineRange.length))
-
+            let end = NSMaxRange(lineRange)
+            guard end < text.length else { return nil }
+            first = lineRange
+            second = text.lineRange(for: NSRange(location: end, length: 0))
         case .up:
             guard lineRange.location > 0 else { return nil }
-            let prevLineRange = ns.lineRange(for: NSRange(location: lineRange.location - 1, length: 0))
-
-            var prevLine = ns.substring(with: prevLineRange)
-            var currentLine = ns.substring(with: lineRange)
-
-            // Handle swapping when current line has no trailing newline (last line)
-            if !currentLine.hasSuffix("\n") && prevLine.hasSuffix("\n") {
-                currentLine = currentLine + "\n"
-                prevLine = String(prevLine.dropLast())
-            }
-
-            let combined = currentLine + prevLine
-            let replaceRange = NSRange(
-                location: prevLineRange.location,
-                length: prevLineRange.length + lineRange.length
-            )
-            var result = ns.replacingCharacters(in: replaceRange, with: combined)
-            if !text.hasSuffix("\n") && result.hasSuffix("\n") {
-                result = String(result.dropLast())
-            }
-            let newLocation = prevLineRange.location
-            return (result, NSRange(location: newLocation, length: lineRange.length))
+            first = text.lineRange(for: NSRange(location: lineRange.location - 1, length: 0))
+            second = lineRange
         }
+
+        func bodyEnd(of range: NSRange) -> Int {
+            guard range.length > 0 else { return range.location }
+            var end = 0
+            text.getLineStart(nil, end: nil, contentsEnd: &end, for: NSRange(location: range.location, length: 0))
+            return end
+        }
+
+        let firstBodyEnd = bodyEnd(of: first)
+        let secondBodyEnd = bodyEnd(of: second)
+        let secondBody = text.substring(with: NSRange(location: second.location, length: secondBodyEnd - second.location))
+        let separator = text.substring(with: NSRange(location: firstBodyEnd, length: NSMaxRange(first) - firstBodyEnd))
+        let firstBody = text.substring(with: NSRange(location: first.location, length: firstBodyEnd - first.location))
+        let finalEnding = text.substring(with: NSRange(location: secondBodyEnd, length: NSMaxRange(second) - secondBodyEnd))
+        let headLength = secondBodyEnd - second.location + separator.utf16.count
+        let selection = direction == .up
+            ? NSRange(location: first.location, length: headLength)
+            : NSRange(location: first.location + headLength, length: firstBodyEnd - first.location + finalEnding.utf16.count)
+        return (NSUnionRange(first, second), secondBody + separator + firstBody + finalEnding, selection)
     }
 }

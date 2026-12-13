@@ -5,7 +5,7 @@ let appVersion: String = {
     let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
     return "\(version) (\(build))"
 }()
-let githubURL = "https://github.com/nickustinov/itsypad-macos"
+let githubURL = "https://github.com/wienkers/notepad"
 
 struct ShortcutKeys: Codable, Equatable {
     var modifiers: UInt

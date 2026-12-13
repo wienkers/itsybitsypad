@@ -1,55 +1,68 @@
 import Foundation
 
 final class FileWatcher {
-    private var sources: [URL: DispatchSourceFileSystemObject] = [:]
-    private var fileDescriptors: [URL: Int32] = [:]
-    private var debounceWork: [URL: DispatchWorkItem] = [:]
+    private struct Watch {
+        let id = UUID()
+        let source: DispatchSourceFileSystemObject
+        var pending: DispatchWorkItem?
+    }
+
+    private let queue = DispatchQueue(label: "Notepad.FileWatcher", qos: .utility)
+    private var watches: [URL: Watch] = [:]
+
+    deinit {
+        for watch in watches.values {
+            watch.pending?.cancel()
+            watch.source.cancel()
+        }
+    }
 
     func watch(url: URL, callback: @escaping () -> Void) {
-        stop(url: url)
+        queue.sync {
+            removeWatch(url)
+            let fd = open(url.path, O_EVTONLY)
+            guard fd >= 0 else { return }
 
-        let fd = open(url.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .delete, .rename, .revoke],
-            queue: .global(qos: .utility)
-        )
-
-        source.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.debounceWork[url]?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard self != nil else { return }
-                DispatchQueue.main.async {
-                    callback()
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd, eventMask: [.write, .delete, .rename, .revoke], queue: queue
+            )
+            let watch = Watch(source: source)
+            let id = watch.id
+            source.setEventHandler { [weak self] in
+                guard let self, self.watches[url]?.id == id else { return }
+                self.watches[url]?.pending?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    DispatchQueue.main.async { [weak self] in
+                        guard self?.isCurrent(url, id: id) == true else { return }
+                        callback()
+                    }
                 }
+                self.watches[url]?.pending = work
+                self.queue.asyncAfter(deadline: .now() + 0.2, execute: work)
             }
-            self.debounceWork[url] = work
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.2, execute: work)
+            source.setCancelHandler { close(fd) }
+            watches[url] = watch
+            source.resume()
         }
-
-        source.setCancelHandler {
-            close(fd)
-        }
-
-        fileDescriptors[url] = fd
-        sources[url] = source
-        source.resume()
     }
 
     func stop(url: URL) {
-        debounceWork[url]?.cancel()
-        debounceWork.removeValue(forKey: url)
-        sources[url]?.cancel()
-        sources.removeValue(forKey: url)
-        fileDescriptors.removeValue(forKey: url)
+        queue.sync { removeWatch(url) }
     }
 
     func stopAll() {
-        for url in sources.keys {
-            stop(url: url)
+        queue.sync {
+            for url in Array(watches.keys) { removeWatch(url) }
         }
+    }
+
+    private func removeWatch(_ url: URL) {
+        guard let old = watches.removeValue(forKey: url) else { return }
+        old.pending?.cancel()
+        old.source.cancel()
+    }
+
+    private func isCurrent(_ url: URL, id: UUID) -> Bool {
+        queue.sync { watches[url]?.id == id }
     }
 }

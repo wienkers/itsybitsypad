@@ -1,10 +1,10 @@
+import Bonsplit
 import SwiftUI
 
 enum SettingsTab: String, CaseIterable, Identifiable {
     case general
     case editor
     case appearance
-    case clipboard
 
     var id: String { rawValue }
 
@@ -13,7 +13,6 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .general: return String(localized: "settings.tab.general", defaultValue: "General")
         case .editor: return String(localized: "settings.tab.editor", defaultValue: "Editor")
         case .appearance: return String(localized: "settings.tab.appearance", defaultValue: "Appearance")
-        case .clipboard: return String(localized: "settings.tab.clipboard", defaultValue: "Clipboard")
         }
     }
 
@@ -22,37 +21,28 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .general: return "gearshape"
         case .editor: return "square.and.pencil"
         case .appearance: return "paintbrush"
-        case .clipboard: return "paperclip"
         }
     }
 }
 
 struct SettingsView: View {
+    static let idealSize = CGSize(width: 600, height: 440)
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.controlActiveState) private var controlActiveState
     @ObservedObject private var store = SettingsStore.shared
     @State private var selectedTab: SettingsTab = .general
+    @State private var hoveredTab: SettingsTab?
 
     var body: some View {
         HStack(spacing: 0) {
-            VStack(spacing: 2) {
-                ForEach(SettingsTab.allCases) { tab in
-                    Button {
-                        selectedTab = tab
-                    } label: {
-                        Label(tab.label, systemImage: tab.icon)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 6)
-                            .padding(.horizontal, 8)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(selectedTab == tab ? Color.accentColor.opacity(0.2) : Color.clear)
-                    )
+            GlassEffectContainer {
+                VStack(spacing: 4) {
+                    ForEach(SettingsTab.allCases, content: sidebarButton)
+                    Spacer()
                 }
-                Spacer()
+                .padding(10)
             }
-            .padding(10)
             .frame(width: 170)
             .background(.ultraThinMaterial)
 
@@ -66,31 +56,69 @@ struct SettingsView: View {
                     EditorSettingsView(store: store)
                 case .appearance:
                     AppearanceSettingsView(store: store)
-                case .clipboard:
-                    ClipboardSettingsView(store: store)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 600, height: 400)
+        .frame(minWidth: 560, idealWidth: Self.idealSize.width, minHeight: 400, idealHeight: Self.idealSize.height)
         .onAppear {
             store.syncLaunchAtLoginStatus()
         }
+    }
+
+    private func sidebarButton(for tab: SettingsTab) -> some View {
+        let isSelected = selectedTab == tab
+        let isActive = isSelected && controlActiveState == .key
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let glass: Glass = if isActive {
+            .regular.tint(TabBarColors.silverActiveTint(for: colorScheme)).interactive()
+        } else if isSelected {
+            .regular.tint(TabBarColors.silverPassiveTint(for: colorScheme))
+        } else {
+            .identity
+        }
+        return Button {
+            selectedTab = tab
+        } label: {
+            Label(tab.label, systemImage: tab.icon)
+                .fontWeight(isSelected ? .semibold : .regular)
+                .foregroundStyle(isSelected ? Color.primary.opacity(isActive ? 1 : 0.76) : TabBarColors.inactiveText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 7)
+                .padding(.horizontal, 10)
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .background(.primary.opacity(!isSelected && hoveredTab == tab ? 0.07 : 0), in: shape)
+        .glassEffect(glass, in: shape)
+        .overlay {
+            if isActive {
+                shape.strokeBorder(TabBarColors.silverActiveRim(for: colorScheme), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            } else if isSelected {
+                shape.strokeBorder(TabBarColors.silverPassiveRim(for: colorScheme), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                if hovering { hoveredTab = tab }
+                else if hoveredTab == tab { hoveredTab = nil }
+            }
+        }
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
 struct GeneralSettingsView: View {
     @ObservedObject var store: SettingsStore
-    @ObservedObject private var tabStore = TabStore.shared
-    @State private var now = Date()
-    private let timer = Timer.publish(every: 30, on: .main, in: .common).autoconnect()
 
     var body: some View {
         Form {
             Section {
                 Toggle(String(localized: "settings.general.open_at_login", defaultValue: "Open at login"), isOn: $store.launchAtLogin)
                 ShortcutRecorderView(
-                    label: String(localized: "settings.general.show_itsypad", defaultValue: "Show Itsypad"),
+                    label: String(localized: "settings.general.show_notepad", defaultValue: "Show Notepad"),
                     shortcut: $store.shortcut,
                     shortcutKeys: Binding(
                         get: { store.shortcutKeys },
@@ -98,32 +126,20 @@ struct GeneralSettingsView: View {
                     )
                 )
                 Toggle(String(localized: "settings.general.show_in_dock", defaultValue: "Show in dock"), isOn: $store.showInDock)
-                    .disabled(!store.showInMenuBar)
-                Toggle(String(localized: "settings.general.show_in_menu_bar", defaultValue: "Show in menu bar"), isOn: $store.showInMenuBar)
-                    .disabled(!store.showInDock)
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(String(localized: "settings.general.show_in_menu_bar", defaultValue: "Show in menu bar"), isOn: $store.showInMenuBar)
+                    if !store.showInDock && !store.showInMenuBar {
+                        Text(String(localized: "settings.general.zero_chrome_hint", defaultValue: "Open settings anytime with ⌘, or by right-clicking empty tab-bar space or the top-right buttons."))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle(String(localized: "settings.general.new_tab_on_launch", defaultValue: "New tab on launch"), isOn: $store.newTabOnLaunch)
                     Text(String(localized: "settings.general.new_tab_on_launch_description", defaultValue: "Creates an empty tab on launch if none exists."))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                #if !SWIFT_PACKAGE
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle(String(localized: "settings.general.icloud_sync", defaultValue: "iCloud sync"), isOn: Binding(
-                        get: { store.icloudSync },
-                        set: { store.setICloudSync($0) }
-                    ))
-                    Text(String(localized: "settings.general.icloud_sync_description", defaultValue: "Syncs scratch tabs and clipboard history (text only) across devices. File-backed tabs are not synced."))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    if store.icloudSync {
-                        Text(lastSyncLabel)
-                            .font(.footnote)
-                            .foregroundStyle(.tertiary)
-                            .onReceive(timer) { now = $0 }
-                    }
-                }
-                #endif
             }
 
             Section(String(localized: "settings.general.about", defaultValue: "About")) {
@@ -137,26 +153,10 @@ struct GeneralSettingsView: View {
                     Text(String(localized: "settings.general.source_code", defaultValue: "Source code"))
                     Spacer()
                     Link(String(localized: "settings.general.github", defaultValue: "GitHub"), destination: URL(string: githubURL)!)
-                        .foregroundStyle(.secondary)
                 }
             }
         }
         .formStyle(.grouped)
-    }
-
-    private var lastSyncLabel: String {
-        guard let date = tabStore.lastICloudSync else {
-            return String(localized: "settings.general.sync_not_yet", defaultValue: "Not yet synced")
-        }
-        let seconds = Int(now.timeIntervalSince(date))
-        if seconds < 5 {
-            return String(localized: "settings.general.sync_just_now", defaultValue: "Last synced: just now")
-        } else if seconds < 60 {
-            return String(localized: "settings.general.sync_seconds_ago", defaultValue: "Last synced: \(seconds)s ago")
-        } else {
-            let minutes = seconds / 60
-            return String(localized: "settings.general.sync_minutes_ago", defaultValue: "Last synced: \(minutes) min ago")
-        }
     }
 }
 
@@ -188,25 +188,31 @@ struct EditorSettingsView: View {
             }
 
             Section(String(localized: "settings.editor.spacing", defaultValue: "Spacing")) {
+                let lineSpacingTitle = String(localized: "settings.editor.line_spacing", defaultValue: "Line spacing")
                 HStack {
-                    Text(String(localized: "settings.editor.line_spacing", defaultValue: "Line spacing"))
+                    Text(lineSpacingTitle)
                     Spacer()
-                    TextField("", value: $store.lineSpacing, format: .number.precision(.fractionLength(1)))
+                    TextField(lineSpacingTitle, value: $store.lineSpacing, format: .number.precision(.fractionLength(1)))
+                        .labelsHidden()
                         .frame(width: 60)
                         .multilineTextAlignment(.trailing)
                         .textFieldStyle(.roundedBorder)
-                    Stepper("", value: $store.lineSpacing, in: 1.0...2.0, step: 0.1)
+                        .accessibilityLabel(Text(lineSpacingTitle))
+                    Stepper(lineSpacingTitle, value: $store.lineSpacing, in: 1.0...2.0, step: 0.1)
                         .labelsHidden()
                         .controlSize(.small)
                 }
+                let letterSpacingTitle = String(localized: "settings.editor.letter_spacing", defaultValue: "Letter spacing")
                 HStack {
-                    Text(String(localized: "settings.editor.letter_spacing", defaultValue: "Letter spacing"))
+                    Text(letterSpacingTitle)
                     Spacer()
-                    TextField("", value: $store.letterSpacing, format: .number.precision(.fractionLength(1)))
+                    TextField(letterSpacingTitle, value: $store.letterSpacing, format: .number.precision(.fractionLength(1)))
+                        .labelsHidden()
                         .frame(width: 60)
                         .multilineTextAlignment(.trailing)
                         .textFieldStyle(.roundedBorder)
-                    Stepper("", value: $store.letterSpacing, in: 0.0...5.0, step: 0.5)
+                        .accessibilityLabel(Text(letterSpacingTitle))
+                    Stepper(letterSpacingTitle, value: $store.letterSpacing, in: 0.0...5.0, step: 0.5)
                         .labelsHidden()
                         .controlSize(.small)
                 }
@@ -242,103 +248,29 @@ struct AppearanceSettingsView: View {
             }
 
             Section(String(localized: "settings.appearance.font", defaultValue: "Font")) {
-                Picker(String(localized: "settings.appearance.font", defaultValue: "Font"), selection: $store.editorFontName) {
+                Picker(String(localized: "settings.appearance.font_family", defaultValue: "Font family"), selection: $store.editorFontName) {
                     ForEach(SettingsStore.availableFonts, id: \.name) { font in
                         Text(font.displayName).tag(font.name)
                     }
                 }
+                .labelsHidden()
 
+                let sizeTitle = String(localized: "settings.appearance.size", defaultValue: "Size")
                 HStack {
-                    Text(String(localized: "settings.appearance.size", defaultValue: "Size"))
+                    Text(sizeTitle)
                     Spacer()
-                    TextField("", value: $store.editorFontSize, format: .number)
-                        .frame(width: 50)
+                    TextField(sizeTitle, value: $store.editorFontSize, format: .number)
+                        .labelsHidden()
+                        .frame(width: 60)
+                        .multilineTextAlignment(.trailing)
                         .textFieldStyle(.roundedBorder)
-                    Stepper("", value: $store.editorFontSize, in: 8...36, step: 1)
+                        .accessibilityLabel(Text(sizeTitle))
+                    Stepper(sizeTitle, value: $store.editorFontSize, in: 8...36, step: 1)
                         .labelsHidden()
                         .controlSize(.small)
                 }
             }
         }
         .formStyle(.grouped)
-    }
-}
-
-struct ClipboardSettingsView: View {
-    @ObservedObject var store: SettingsStore
-
-    var body: some View {
-        Form {
-            Section {
-                Toggle(String(localized: "settings.clipboard.enable", defaultValue: "Enable clipboard manager"), isOn: $store.clipboardEnabled)
-                if store.clipboardEnabled {
-                    ShortcutRecorderView(
-                        label: String(localized: "settings.clipboard.show_clipboard", defaultValue: "Show clipboard"),
-                        shortcut: $store.clipboardShortcut,
-                        shortcutKeys: Binding(
-                            get: { store.clipboardShortcutKeys },
-                            set: { store.clipboardShortcutKeys = $0 }
-                        )
-                    )
-                }
-            }
-
-            if store.clipboardEnabled {
-                Section(String(localized: "settings.clipboard.behaviour", defaultValue: "Behaviour")) {
-                    Picker(String(localized: "settings.clipboard.default_action", defaultValue: "Default action"), selection: $store.clipboardClickAction) {
-                        Text(String(localized: "settings.clipboard.copy_to_clipboard", defaultValue: "Copy to clipboard")).tag("copy")
-                        Text(String(localized: "settings.clipboard.paste_into_app", defaultValue: "Paste into active app")).tag("paste")
-                    }
-                }
-
-                Section(String(localized: "settings.clipboard.history", defaultValue: "History")) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Picker(String(localized: "settings.clipboard.auto_delete", defaultValue: "Auto-delete entries older than"), selection: $store.clipboardAutoDelete) {
-                            Text(String(localized: "settings.clipboard.never", defaultValue: "Never")).tag("never")
-                            Text(String(localized: "settings.clipboard.1_hour", defaultValue: "1 hour")).tag("1h")
-                            Text(String(localized: "settings.clipboard.12_hours", defaultValue: "12 hours")).tag("12h")
-                            Text(String(localized: "settings.clipboard.1_day", defaultValue: "1 day")).tag("1d")
-                            Text(String(localized: "settings.clipboard.7_days", defaultValue: "7 days")).tag("7d")
-                            Text(String(localized: "settings.clipboard.14_days", defaultValue: "14 days")).tag("14d")
-                            Text(String(localized: "settings.clipboard.30_days", defaultValue: "30 days")).tag("30d")
-                        }
-                        Text(String(localized: "settings.clipboard.max_entries", defaultValue: "Clipboard history stores up to 1,000 entries maximum."))
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Section(String(localized: "settings.clipboard.display", defaultValue: "Display")) {
-                    Picker(String(localized: "settings.clipboard.view_mode", defaultValue: "View mode"), selection: $store.clipboardViewMode) {
-                        Text(String(localized: "settings.clipboard.grid", defaultValue: "Grid")).tag("grid")
-                        Text(String(localized: "settings.clipboard.panels", defaultValue: "Panels")).tag("panels")
-                    }
-                    HStack {
-                        Text(String(localized: "settings.clipboard.preview_lines", defaultValue: "Preview lines"))
-                        Spacer()
-                        TextField("", value: $store.clipboardPreviewLines, format: .number)
-                            .frame(width: 50)
-                            .textFieldStyle(.roundedBorder)
-                        Stepper("", value: $store.clipboardPreviewLines, in: 1...20)
-                            .labelsHidden()
-                            .controlSize(.small)
-                    }
-                    HStack {
-                        Text(String(localized: "settings.clipboard.font_size", defaultValue: "Font size"))
-                        Spacer()
-                        TextField("", value: $store.clipboardFontSize, format: .number)
-                            .frame(width: 50)
-                            .textFieldStyle(.roundedBorder)
-                        Stepper("", value: $store.clipboardFontSize, in: 8...24, step: 1)
-                            .labelsHidden()
-                            .controlSize(.small)
-                    }
-                }
-            }
-        }
-        .formStyle(.grouped)
-        .onChange(of: store.clipboardAutoDelete) {
-            ClipboardStore.shared.pruneExpiredEntries()
-        }
     }
 }

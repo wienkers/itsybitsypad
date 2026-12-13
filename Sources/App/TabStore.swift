@@ -1,6 +1,6 @@
 import Cocoa
 
-struct TabData: Identifiable, Equatable {
+struct TabData: Identifiable, Equatable, Sendable {
     let id: UUID
     var name: String
     var content: String
@@ -9,9 +9,9 @@ struct TabData: Identifiable, Equatable {
     var bookmark: Data?
     var languageLocked: Bool
     var isDirty: Bool
-    var isPinned: Bool
     var cursorPosition: Int
     var lastModified: Date
+    var needsLanguageDetection = false
 
     init(
         id: UUID = UUID(),
@@ -22,7 +22,6 @@ struct TabData: Identifiable, Equatable {
         bookmark: Data? = nil,
         languageLocked: Bool = false,
         isDirty: Bool = false,
-        isPinned: Bool = false,
         cursorPosition: Int = 0,
         lastModified: Date = Date()
     ) {
@@ -34,7 +33,6 @@ struct TabData: Identifiable, Equatable {
         self.bookmark = bookmark
         self.languageLocked = languageLocked
         self.isDirty = isDirty
-        self.isPinned = isPinned
         self.cursorPosition = cursorPosition
         self.lastModified = lastModified
     }
@@ -51,10 +49,18 @@ extension TabData: Codable {
         bookmark = try c.decodeIfPresent(Data.self, forKey: .bookmark)
         languageLocked = try c.decode(Bool.self, forKey: .languageLocked)
         isDirty = try c.decodeIfPresent(Bool.self, forKey: .isDirty) ?? false
-        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         cursorPosition = try c.decode(Int.self, forKey: .cursorPosition)
         lastModified = try c.decodeIfPresent(Date.self, forKey: .lastModified) ?? .distantPast
+        needsLanguageDetection = try c.decodeIfPresent(Bool.self, forKey: .needsLanguageDetection)
+            ?? (lastModified == .distantPast)
     }
+}
+
+struct RestoredFileConflict: Sendable {
+    let tabID: UUID
+    let tabName: String
+    let fileURL: URL
+    let diskContent: String
 }
 
 class TabStore: ObservableObject {
@@ -62,14 +68,18 @@ class TabStore: ObservableObject {
 
     @Published var tabs: [TabData] = []
     @Published var selectedTabID: UUID?
-    @Published var lastICloudSync: Date?
     private(set) var savedLayout: LayoutNode?
     var currentLayout: LayoutNode?
+    private(set) var pendingDiskReconciliation = Set<UUID>()
 
     private var saveDebounceWork: DispatchWorkItem?
-    private var languageDetectWork: DispatchWorkItem?
+    private var languageDetectWork: [UUID: DispatchWorkItem] = [:]
+    private var detectionRevisions: [UUID: UInt64] = [:]
+    private var nextDetectionRevision: UInt64 = 0
+    private var contentRevisions: [UUID: UInt64] = [:]
+    private var statsCache: [UUID: (revision: UInt64, content: String, stats: TabStats)] = [:]
+    private let persistence = SessionPersistence()
     private let sessionURL: URL
-    private var kvsMigration: KVSMigration?
 
     var selectedTab: TabData? {
         tabs.first { $0.id == selectedTabID }
@@ -79,19 +89,14 @@ class TabStore: ObservableObject {
         if let sessionURL {
             self.sessionURL = sessionURL
         } else {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            let itsypadDir = appSupport.appendingPathComponent("Itsypad")
-            try? FileManager.default.createDirectory(at: itsypadDir, withIntermediateDirectories: true)
-            self.sessionURL = itsypadDir.appendingPathComponent("session.json")
+            let supportDirectory = LegacyMigration.notepadSupportDirectory
+            try? FileManager.default.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
+            self.sessionURL = supportDirectory.appendingPathComponent("session.json")
         }
 
         let isFirstLaunch = !FileManager.default.fileExists(atPath: self.sessionURL.path)
 
-        TabStore.migrateLegacyData(to: sessionURL ?? self.sessionURL)
         restoreSession()
-        kvsMigration = KVSMigration(flagKey: "kvsTabsMigrated") { [weak self] kvs in
-            self?.importKVSTabs(from: kvs) ?? false
-        }
 
         if tabs.isEmpty {
             if isFirstLaunch {
@@ -108,34 +113,26 @@ class TabStore: ObservableObject {
         let tab = TabData()
         tabs.append(tab)
         selectedTabID = tab.id
-        CloudSyncEngine.shared.recordChanged(tab.id)
         scheduleSave()
     }
 
     static var welcomeContent: String {
         String(localized: "welcome.content", defaultValue: """
-        # Welcome to Itsypad
+        # Welcome to Notepad
 
-        A tiny, fast scratchpad that lives in your menu bar.
+        A scratchpad for notes, ideas and code.
 
-        Here's what you can do:
-
-        - [x] Download Itsypad
-        - [ ] Write notes, ideas, code snippets
-        - [ ] Use automatic checklists, bullet and numbered lists
-        - [ ] Split the editor into multiple panes
-        - [ ] Browse clipboard history
-        - [ ] Try Itsypad for iOS
-        - [ ] Sync tabs across devices with iCloud
-        - [ ] Switch between themes in settings
-
-        Happy writing! Close this tab whenever you're ready to start.
+        - Double-tap left Option (⌥) to show or hide Notepad.
+        - Double-tap Command (⌘) to switch focus between Notepad and your previous app while the scratchpad stays visible.
+        - Open a new tab with ⌘T, or split the editor into panes from the View menu.
+        - Type `- [ ]` to start a checklist. Click a checkbox or press ⌘Return to toggle it.
+        - Paste a code snippet to try automatic language detection and syntax highlighting.
         """)
     }
 
     func addWelcomeTab() {
         let tab = TabData(
-            name: String(localized: "welcome.tab_name", defaultValue: "Welcome to Itsypad"),
+            name: String(localized: "welcome.tab_name", defaultValue: "Welcome to Notepad"),
             content: Self.welcomeContent,
             language: "markdown"
         )
@@ -146,13 +143,13 @@ class TabStore: ObservableObject {
 
     func closeTab(id: UUID) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
-        let isScratch = tabs[index].fileURL == nil
         if let url = tabs[index].fileURL {
             url.stopAccessingSecurityScopedResource()
         }
-        if isScratch {
-            CloudSyncEngine.shared.recordDeleted(id)
-        }
+        cancelDetection(id: id)
+        pendingDiskReconciliation.remove(id)
+        contentRevisions.removeValue(forKey: id)
+        statsCache.removeValue(forKey: id)
         tabs.remove(at: index)
 
         if selectedTabID == id {
@@ -167,8 +164,14 @@ class TabStore: ObservableObject {
     }
 
     func updateContent(id: UUID, content: String) {
-        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
-        guard tabs[index].content != content else { return }
+        updateContent(id: id, content: content, knownCharacterEdit: false)
+    }
+
+    func updateContent(id: UUID, content: String, knownCharacterEdit: Bool) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }),
+              knownCharacterEdit || tabs[index].content != content else { return }
+        contentRevisions[id, default: 0] &+= 1
+        statsCache.removeValue(forKey: id)
 
         // Batch mutations into a single array setter to fire @Published once
         var tab = tabs[index]
@@ -176,13 +179,11 @@ class TabStore: ObservableObject {
         // Scratch tab emptied back to its initial state has no real changes to preserve.
         tab.isDirty = !(tab.fileURL == nil && content.isEmpty)
         tab.lastModified = Date()
+        tab.needsLanguageDetection = !tab.languageLocked
 
         // Auto-name from first line when no file
         if tab.fileURL == nil {
-            let firstLine = content.prefix(while: { $0 != "\n" && $0 != "\r" })
-            let trimmed = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            let newName = trimmed.isEmpty ? String(localized: "tab.untitled", defaultValue: "Untitled") : String(trimmed.prefix(30))
-            tab.name = newName
+            tab.name = Self.title(for: content)
         }
 
         tabs[index] = tab
@@ -192,47 +193,92 @@ class TabStore: ObservableObject {
             scheduleLanguageDetection(id: tab.id, content: content, name: tab.name, fileURL: tab.fileURL)
         }
 
-        if tab.fileURL == nil {
-            CloudSyncEngine.shared.recordChanged(id)
-        }
-
         scheduleSave()
+    }
+
+    private static func title(for content: String) -> String {
+        var prefix: Substring = content[content.startIndex..<content.startIndex]
+        var start: String.Index?
+        var count = 0
+        var hasMoreText = false
+        var index = content.startIndex
+        while index < content.endIndex {
+            let character = content[index]
+            if character.isNewline { break }
+            let next = content.index(after: index)
+            if start == nil, !character.isWhitespace { start = index }
+            if let start {
+                if count < 30 {
+                    prefix = content[start..<next]
+                    count += 1
+                    if count == 30, !character.isWhitespace { break }
+                } else if !character.isWhitespace {
+                    hasMoreText = true
+                    break
+                }
+            }
+            index = next
+        }
+        guard start != nil else { return String(localized: "tab.untitled", defaultValue: "Untitled") }
+        if hasMoreText { return String(prefix) }
+        while prefix.last?.isWhitespace == true { prefix.removeLast() }
+        return String(prefix)
+    }
+
+    func stats(for tab: TabData) -> TabStats {
+        let revision = contentRevisions[tab.id, default: 0]
+        if let cached = statsCache[tab.id], cached.revision == revision, cached.content == tab.content {
+            return cached.stats
+        }
+        let stats = TabStats.compute(content: tab.content)
+        statsCache[tab.id] = (revision, tab.content, stats)
+        return stats
     }
 
     /// Fires when auto-detection changes a tab's language: (tabID, newLanguage).
     var onLanguageDetected: ((UUID, String) -> Void)?
 
-    private func scheduleLanguageDetection(id: UUID, content: String, name: String?, fileURL: URL?) {
-        languageDetectWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, let index = self.tabs.firstIndex(where: { $0.id == id }),
+    private func cancelDetection(id: UUID) {
+        languageDetectWork.removeValue(forKey: id)?.cancel()
+        detectionRevisions.removeValue(forKey: id)
+    }
+
+    private func scheduleLanguageDetection(
+        id: UUID, content: String, name: String?, fileURL: URL?,
+        delay: TimeInterval = 1, lockResult: Bool = false
+    ) {
+        cancelDetection(id: id)
+        guard let index = tabs.firstIndex(where: { $0.id == id }), !tabs[index].languageLocked else { return }
+        if !tabs[index].needsLanguageDetection { tabs[index].needsLanguageDetection = true }
+        nextDetectionRevision &+= 1
+        let revision = nextDetectionRevision
+        detectionRevisions[id] = revision
+        let work = LanguageDetector.shared.detectionWork(text: content, name: name, fileURL: fileURL) { [weak self] result in
+            guard let self, self.detectionRevisions[id] == revision else { return }
+            self.cancelDetection(id: id)
+            guard let index = self.tabs.firstIndex(where: { $0.id == id }),
                   !self.tabs[index].languageLocked else { return }
-            let result = LanguageDetector.shared.detect(text: content, name: name, fileURL: fileURL)
-            let oldLang = self.tabs[index].language
-            if result.confidence > 0 {
-                self.tabs[index].language = result.lang
-            } else if oldLang != "plain" && result.lang == "plain" {
-                self.tabs[index].language = "plain"
-            }
-            let newLang = self.tabs[index].language
-            NSLog("[AutoDetect] RESULT: '%@' -> '%@' (confidence=%d, name=%@)",
-                  oldLang, newLang, result.confidence, name ?? "(untitled)")
-            if newLang != oldLang {
-                self.onLanguageDetected?(id, newLang)
-            }
+            let changed = self.tabs[index].language != result.lang
+            let lockChanged = self.tabs[index].languageLocked != lockResult
+            var tab = self.tabs[index]
+            tab.language = result.lang
+            tab.languageLocked = lockResult
+            tab.needsLanguageDetection = false
+            self.tabs[index] = tab
+            if changed || lockChanged { self.onLanguageDetected?(id, result.lang) }
+            self.scheduleSave()
         }
-        languageDetectWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+        languageDetectWork[id] = work
+        LanguageDetector.queue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     func updateLanguage(id: UUID, language: String) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        cancelDetection(id: id)
         tabs[index].language = language
         tabs[index].languageLocked = true
+        tabs[index].needsLanguageDetection = false
         tabs[index].lastModified = Date()
-        if tabs[index].fileURL == nil {
-            CloudSyncEngine.shared.recordChanged(id)
-        }
         scheduleSave()
     }
 
@@ -247,38 +293,47 @@ class TabStore: ObservableObject {
 
     func updateCursorPosition(id: UUID, position: Int) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        guard tabs[index].cursorPosition != position else { return }
         tabs[index].cursorPosition = position
+        scheduleSave()
     }
 
     // MARK: - File operations
 
-    func saveFile(id: UUID) {
-        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+    @discardableResult
+    func saveFile(id: UUID) -> Bool {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return false }
 
         if let fileURL = tabs[index].fileURL {
             do {
                 try tabs[index].content.write(to: fileURL, atomically: true, encoding: .utf8)
+                pendingDiskReconciliation.remove(id)
                 tabs[index].isDirty = false
                 scheduleSave()
+                return true
             } catch {
                 NSLog("Failed to save file: \(error)")
+                return false
             }
         } else {
-            saveFileAs(id: id)
+            return saveFileAs(id: id)
         }
     }
 
-    func saveFileAs(id: UUID) {
-        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+    @discardableResult
+    func saveFileAs(id: UUID) -> Bool {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return false }
 
         let panel = NSSavePanel()
         panel.nameFieldStringValue = tabs[index].name
         panel.canCreateDirectories = true
 
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runModal() == .OK, let url = panel.url,
+              let index = tabs.firstIndex(where: { $0.id == id }) else { return false }
 
         do {
             try tabs[index].content.write(to: url, atomically: true, encoding: .utf8)
+            pendingDiskReconciliation.remove(id)
             tabs[index].fileURL = url
             tabs[index].name = url.lastPathComponent
             tabs[index].isDirty = false
@@ -289,13 +344,21 @@ class TabStore: ObservableObject {
             )
 
             if let lang = LanguageDetector.shared.detectFromExtension(name: url.lastPathComponent) {
+                cancelDetection(id: id)
+                let languageChanged = tabs[index].language != lang
                 tabs[index].language = lang
                 tabs[index].languageLocked = true
+                tabs[index].needsLanguageDetection = false
+                if languageChanged { onLanguageDetected?(id, lang) }
+            } else if !tabs[index].languageLocked {
+                scheduleLanguageDetection(id: id, content: tabs[index].content, name: nil, fileURL: url)
             }
 
             scheduleSave()
+            return true
         } catch {
             NSLog("Failed to save file: \(error)")
+            return false
         }
     }
 
@@ -322,7 +385,6 @@ class TabStore: ObservableObject {
             let content = try String(contentsOf: url, encoding: .utf8)
             let name = url.lastPathComponent
             let lang = LanguageDetector.shared.detectFromExtension(name: name)
-                ?? LanguageDetector.shared.detect(text: content, name: name, fileURL: url).lang
             let bookmarkData = try? url.bookmarkData(
                 options: .withSecurityScope,
                 includingResourceValuesForKeys: nil,
@@ -332,13 +394,17 @@ class TabStore: ObservableObject {
             let tab = TabData(
                 name: name,
                 content: content,
-                language: lang,
+                language: lang ?? "plain",
                 fileURL: url,
                 bookmark: bookmarkData,
-                languageLocked: true
+                languageLocked: lang != nil
             )
             tabs.append(tab)
             selectedTabID = tab.id
+            if lang == nil {
+                scheduleLanguageDetection(id: tab.id, content: content, name: nil, fileURL: url,
+                                          delay: 0, lockResult: true)
+            }
             scheduleSave()
         } catch {
             NSLog("Failed to open file: \(error)")
@@ -351,14 +417,30 @@ class TabStore: ObservableObject {
 
         do {
             let content = try String(contentsOf: fileURL, encoding: .utf8)
-            tabs[index].content = content
-            tabs[index].isDirty = false
-            scheduleSave()
+            replaceFromDisk(id: id, content: content)
             return true
         } catch {
             NSLog("Failed to reload file from disk: \(error)")
             return false
         }
+    }
+
+    func replaceFromDisk(id: UUID, content: String) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        pendingDiskReconciliation.remove(id)
+        var tab = tabs[index]
+        if tab.content != content {
+            contentRevisions[id, default: 0] &+= 1
+            statsCache.removeValue(forKey: id)
+            tab.content = content
+            tab.needsLanguageDetection = !tab.languageLocked
+        }
+        tab.isDirty = false
+        tabs[index] = tab
+        if tab.needsLanguageDetection {
+            scheduleLanguageDetection(id: id, content: content, name: tab.name, fileURL: tab.fileURL)
+        }
+        scheduleSave()
     }
 
     func moveTab(from sourceIndex: Int, to destinationIndex: Int) {
@@ -371,229 +453,128 @@ class TabStore: ObservableObject {
         scheduleSave()
     }
 
-    // MARK: - Cloud sync
-
-    struct CloudMergeResult {
-        var newTabIDs: [UUID] = []
-        var updatedTabIDs: [UUID] = []
-        var removedTabIDs: [UUID] = []
-    }
-
-    static let cloudTabsMerged = Notification.Name("cloudTabsMerged")
-
-    func applyCloudTab(_ data: CloudTabRecord) {
-        var result = CloudMergeResult()
-
-        if let localIndex = tabs.firstIndex(where: { $0.id == data.id }) {
-            // During first sync, local tabs are authoritative – skip updates
-            if CloudSyncEngine.shared.isFirstSync { return }
-            // Only accept cloud version if it's newer than local
-            guard data.lastModified > tabs[localIndex].lastModified else { return }
-            if tabs[localIndex].content != data.content
-                || tabs[localIndex].name != data.name
-                || tabs[localIndex].language != data.language {
-                tabs[localIndex].content = data.content
-                tabs[localIndex].name = data.name
-                tabs[localIndex].language = data.language
-                tabs[localIndex].languageLocked = data.languageLocked
-                tabs[localIndex].lastModified = data.lastModified
-                result.updatedTabIDs.append(data.id)
-            }
-        } else {
-            let tab = TabData(
-                id: data.id,
-                name: data.name,
-                content: data.content,
-                language: data.language,
-                languageLocked: data.languageLocked,
-                isDirty: !data.content.isEmpty,
-                lastModified: data.lastModified
-            )
-            tabs.append(tab)
-            result.newTabIDs.append(data.id)
-        }
-
-        let changed = !result.newTabIDs.isEmpty || !result.updatedTabIDs.isEmpty
-        lastICloudSync = Date()
-
-        if changed {
-            NotificationCenter.default.post(
-                name: Self.cloudTabsMerged,
-                object: self,
-                userInfo: ["result": result]
-            )
-            scheduleSave()
-        }
-    }
-
-    func removeCloudTab(id: UUID) {
-        // During first sync, local tabs are authoritative – skip removals
-        if CloudSyncEngine.shared.isFirstSync { return }
-        guard tabs.contains(where: { $0.id == id }) else { return }
-
-        var result = CloudMergeResult()
-        result.removedTabIDs.append(id)
-        tabs.removeAll { $0.id == id }
-
-        if tabs.isEmpty {
-            addNewTab()
-        }
-
-        lastICloudSync = Date()
-        NotificationCenter.default.post(
-            name: Self.cloudTabsMerged,
-            object: self,
-            userInfo: ["result": result]
-        )
-        scheduleSave()
-    }
-
-    // MARK: - KVS migration (v1.6.0 iCloud sync → App Store)
-
-    @discardableResult
-    private func importKVSTabs(from kvs: NSUbiquitousKeyValueStore) -> Bool {
-        // The old KVS sync stored tabs under the "tabs" key as JSON-encoded [TabData].
-        // TabData's Codable init handles missing optional fields (isPinned, bookmark, etc.)
-        // via defaults, so decoding old payloads works without a legacy struct.
-        guard let data = kvs.data(forKey: "tabs"),
-              let kvsTabs = try? JSONDecoder().decode([TabData].self, from: data),
-              !kvsTabs.isEmpty else { return false }
-
-        let existingIDs = Set(tabs.map { $0.id })
-        let newTabs = kvsTabs.filter { !existingIDs.contains($0.id) }
-
-        if !newTabs.isEmpty {
-            // If the only local tab is the empty default "Untitled" tab created on
-            // first launch, replace it entirely with the KVS tabs.
-            let isDefaultOnly = tabs.count == 1 && tabs[0].content.isEmpty
-            if isDefaultOnly {
-                tabs = kvsTabs
-                selectedTabID = kvsTabs.first?.id
-            } else {
-                tabs.append(contentsOf: newTabs)
-            }
-            scheduleSave()
-        }
-
-        // Remove KVS keys so the old data isn't re-imported if this code runs again
-        // (belt-and-suspenders alongside the UserDefaults flag).
-        kvs.removeObject(forKey: "tabs")
-        kvs.removeObject(forKey: "deletedTabIDs")
-        kvs.synchronize()
-        UserDefaults.standard.set(true, forKey: "kvsTabsMigrated")
-        NSLog("[KVS Migration] Imported %d tabs from iCloud KVS", newTabs.count)
-        return true
-    }
-
-    // MARK: - Legacy data migration (non-sandboxed → sandboxed path)
-    //
-    // Background: versions up to 1.6.0 ran without App Sandbox, so session.json
-    // lived at ~/Library/Application Support/Itsypad/session.json. Starting with
-    // 1.8.0 we enabled App Sandbox for App Store distribution, which moves the
-    // data directory into ~/Library/Containers/com.nickustinov.itsypad/Data/
-    // Library/Application Support/Itsypad/session.json.
-    //
-    // Problem: users upgrading from ≤1.6.0 to 1.8.x lost all their tabs because
-    // the sandboxed app couldn't see the old session.json at the non-sandboxed path.
-    //
-    // Solution: the direct-download build (itsypad-direct.entitlements) has a
-    // temporary-exception entitlement granting read-write access to the old path
-    // (com.apple.security.temporary-exception.files.home-relative-path.read-write).
-    // On first launch, this method reads the old session.json, merges its tabs
-    // into the new sandboxed session, and deletes the old file.
-    //
-    // Note: the App Store build does NOT have this entitlement (Apple would reject
-    // it), so this migration only works for users upgrading the direct-download
-    // version. App Store users coming from ≤1.6.0 are covered by the KVS migration
-    // above (if they had iCloud sync enabled) or are out of luck (no local file
-    // access from sandbox).
-    //
-    // Uses getpwuid() to find the real home directory because NSHomeDirectory()
-    // returns the sandbox container path when sandboxed.
-
-    private static func migrateLegacyData(to sandboxedURL: URL) {
-        let fm = FileManager.default
-
-        guard let pw = getpwuid(getuid()), let home = pw.pointee.pw_dir else { return }
-        let realHome = String(cString: home)
-        let oldDir = "\(realHome)/Library/Application Support/Itsypad"
-        let oldFile = "\(oldDir)/session.json"
-
-        NSLog("[Migration] session: oldFile=%@ sandboxed=%@ exists=%d",
-              oldFile, sandboxedURL.path, fm.fileExists(atPath: oldFile))
-
-        // Same path means we're running non-sandboxed – nothing to migrate
-        guard oldFile != sandboxedURL.path else { return }
-
-        guard fm.fileExists(atPath: oldFile) else { return }
-
-        guard let oldData = try? Data(contentsOf: URL(fileURLWithPath: oldFile)),
-              let oldSession = try? JSONDecoder().decode(SessionData.self, from: oldData),
-              !oldSession.tabs.isEmpty else {
-            try? fm.removeItem(atPath: oldFile)
-            return
-        }
-
-        let existingSession: SessionData?
-        if let data = try? Data(contentsOf: sandboxedURL) {
-            existingSession = try? JSONDecoder().decode(SessionData.self, from: data)
-        } else {
-            existingSession = nil
-        }
-
-        var mergedTabs: [TabData]
-        if let existing = existingSession {
-            let existingIDs = Set(existing.tabs.map { $0.id })
-            let newTabs = oldSession.tabs.filter { !existingIDs.contains($0.id) }
-            let isDefaultOnly = existing.tabs.count == 1 && existing.tabs[0].content.isEmpty
-            mergedTabs = isDefaultOnly ? oldSession.tabs : existing.tabs + newTabs
-        } else {
-            mergedTabs = oldSession.tabs
-        }
-
-        let selectedID = existingSession?.selectedTabID ?? oldSession.selectedTabID
-        let layout = existingSession?.layout ?? oldSession.layout
-        let merged = SessionData(tabs: mergedTabs, selectedTabID: selectedID, layout: layout)
-
-        do {
-            let encoded = try JSONEncoder().encode(merged)
-            try encoded.write(to: sandboxedURL, options: .atomic)
-            try? fm.removeItem(atPath: oldFile)
-            NSLog("[Migration] Merged %d legacy tabs into session", oldSession.tabs.count)
-        } catch {
-            NSLog("[Migration] Failed to migrate session.json: \(error)")
-        }
-    }
-
     // MARK: - Session persistence
 
     func scheduleSave() {
         saveDebounceWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.saveSession()
+            guard let self else { return }
+            MainActor.assumeIsolated {
+                self.saveDebounceWork = nil
+                self.persistSession(wait: false)
+            }
         }
         saveDebounceWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
 
     func saveSession() {
-        do {
-            let session = SessionData(tabs: tabs, selectedTabID: selectedTabID, layout: currentLayout)
-            let data = try JSONEncoder().encode(session)
-            try data.write(to: sessionURL, options: .atomic)
-        } catch {
-            NSLog("Failed to save session: \(error)")
-        }
+        MainActor.assumeIsolated { persistSession(wait: true) }
     }
 
-    /// Autosave everything: write any dirty file-backed tabs to disk and snapshot the
-    /// session (which captures scratch-tab content). Cheap when nothing is dirty.
+    @MainActor
+    private func persistSession(wait: Bool) {
+        saveDebounceWork?.cancel()
+        saveDebounceWork = nil
+        let snapshot = sessionSnapshot()
+        if wait { persistence.flush(snapshot, to: sessionURL) }
+        else { persistence.enqueue(snapshot, to: sessionURL) }
+    }
+
+    @MainActor
+    private func sessionSnapshot() -> SessionData {
+        SessionData(tabs: tabs, selectedTabID: selectedTabID, layout: currentLayout)
+    }
+
+    /// Autosave everything: write any dirty file-backed tabs to disk (excluding unrestored/unreconciled
+    /// disk conflicts) and snapshot the session (which captures scratch-tab content).
     func saveAll() {
-        let dirtyFileIDs = tabs.filter { $0.fileURL != nil && $0.isDirty }.map { $0.id }
+        let dirtyFileIDs = tabs.filter {
+            $0.fileURL != nil && $0.isDirty && !pendingDiskReconciliation.contains($0.id)
+        }.map { $0.id }
         for id in dirtyFileIDs {
             saveFile(id: id)
         }
-        saveSession()
+        MainActor.assumeIsolated { persistSession(wait: false) }
+    }
+
+    func allowAutosaveAfterConflictKeepLocal(id: UUID) {
+        pendingDiskReconciliation.remove(id)
+    }
+
+    @MainActor
+    func reconcileRestoredFiles(
+        onCleanReload: (@MainActor (UUID, String) -> Void)? = nil,
+        onDirtyConflict: (@MainActor (RestoredFileConflict) -> Void)? = nil
+    ) {
+        let pending = tabs.compactMap { tab -> (id: UUID, url: URL, snapshot: String)? in
+            guard pendingDiskReconciliation.contains(tab.id), let url = tab.fileURL else { return nil }
+            return (tab.id, url, tab.content)
+        }
+        guard !pending.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            let reads = await Task.detached(priority: .utility) {
+                pending.map { item in
+                    (
+                        id: item.id,
+                        url: item.url,
+                        snapshotContent: item.snapshot,
+                        diskContent: try? String(contentsOf: item.url, encoding: .utf8)
+                    )
+                }
+            }.value
+            self?.applyReconciledDiskReads(reads, onCleanReload: onCleanReload, onDirtyConflict: onDirtyConflict)
+        }
+    }
+
+    @MainActor
+    func reconcileRestoredFilesSynchronously(
+        onCleanReload: ((UUID, String) -> Void)? = nil,
+        onDirtyConflict: ((RestoredFileConflict) -> Void)? = nil
+    ) {
+        let reads = tabs.compactMap { tab -> (id: UUID, url: URL, snapshotContent: String, diskContent: String?)? in
+            guard pendingDiskReconciliation.contains(tab.id), let url = tab.fileURL else { return nil }
+            return (tab.id, url, tab.content, try? String(contentsOf: url, encoding: .utf8))
+        }
+        applyReconciledDiskReads(reads, onCleanReload: onCleanReload, onDirtyConflict: onDirtyConflict)
+    }
+
+    @MainActor
+    private func applyReconciledDiskReads(
+        _ reads: [(id: UUID, url: URL, snapshotContent: String, diskContent: String?)],
+        onCleanReload: ((UUID, String) -> Void)?,
+        onDirtyConflict: ((RestoredFileConflict) -> Void)?
+    ) {
+        for read in reads {
+            guard pendingDiskReconciliation.contains(read.id),
+                  let index = tabs.firstIndex(where: { $0.id == read.id }),
+                  tabs[index].fileURL == read.url else { continue }
+            guard let diskContent = read.diskContent else {
+                if !tabs[index].isDirty {
+                    tabs[index].isDirty = true
+                    scheduleSave()
+                }
+                continue
+            }
+            if diskContent == tabs[index].content {
+                pendingDiskReconciliation.remove(read.id)
+                if tabs[index].isDirty {
+                    tabs[index].isDirty = false
+                    scheduleSave()
+                }
+            } else if !tabs[index].isDirty, tabs[index].content == read.snapshotContent {
+                pendingDiskReconciliation.remove(read.id)
+                replaceFromDisk(id: read.id, content: diskContent)
+                onCleanReload?(read.id, diskContent)
+            } else {
+                onDirtyConflict?(RestoredFileConflict(
+                    tabID: read.id,
+                    tabName: tabs[index].name,
+                    fileURL: read.url,
+                    diskContent: diskContent
+                ))
+            }
+        }
     }
 
     private func restoreSession() {
@@ -602,8 +583,10 @@ class TabStore: ObservableObject {
         else { return }
 
         tabs = session.tabs
-        selectedTabID = session.selectedTabID ?? tabs.first?.id
-        savedLayout = session.layout
+        let tabIDs = Set(tabs.map(\.id))
+        selectedTabID = session.selectedTabID.flatMap { tabIDs.contains($0) ? $0 : nil } ?? tabs.first?.id
+        savedLayout = session.layout?.pruningEmptyPanes(keeping: tabIDs)
+        currentLayout = savedLayout
 
         // Resolve security-scoped bookmarks for file-backed tabs
         for index in tabs.indices {
@@ -626,54 +609,86 @@ class TabStore: ObservableObject {
             }
         }
 
-        // Re-detect language for unlocked tabs to fix stale detection
-        for index in tabs.indices where !tabs[index].languageLocked {
-            let tab = tabs[index]
-            let result = LanguageDetector.shared.detect(
-                text: tab.content,
-                name: tab.name,
-                fileURL: tab.fileURL
-            )
-            if result.confidence > 0 {
-                tabs[index].language = result.lang
-            } else if result.lang == "plain" && tab.language != "plain" {
-                tabs[index].language = "plain"
+        // Mark restored file-backed tabs for offline disk reconciliation before saveAll() writes them.
+        pendingDiskReconciliation = Set(tabs.compactMap { $0.fileURL != nil ? $0.id : nil })
+
+        // Keep persisted formats visible immediately. Revalidate legacy snapshots
+        // and file extensions that disagree with the saved format.
+        for tab in tabs where !tab.languageLocked && !tab.content.isEmpty {
+            let extensionLanguage = tab.fileURL.flatMap {
+                LanguageDetector.shared.detectFromExtension(name: $0.lastPathComponent)
+            }
+            if tab.needsLanguageDetection || extensionLanguage.map({ $0 != tab.language }) == true {
+                scheduleLanguageDetection(id: tab.id, content: tab.content, name: tab.name, fileURL: tab.fileURL)
             }
         }
     }
 }
 
-struct SessionData: Codable {
+private final class SessionPersistence {
+    private let queue = DispatchQueue(label: "Notepad.SessionPersistence", qos: .utility)
+    private var lastWritten: SessionData?
+
+    func enqueue(_ snapshot: SessionData, to url: URL) {
+        queue.async { self.write(snapshot, to: url) }
+    }
+
+    func flush(_ snapshot: SessionData, to url: URL) {
+        let work = DispatchWorkItem { self.write(snapshot, to: url) }
+        queue.async(execute: work)
+        work.wait()
+    }
+
+    private func write(_ snapshot: SessionData, to url: URL) {
+        guard snapshot != lastWritten || !FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            let data = try JSONEncoder().encode(snapshot)
+            try data.write(to: url, options: .atomic)
+            lastWritten = snapshot
+        } catch {
+            NSLog("Failed to save session: %@", error.localizedDescription)
+        }
+    }
+}
+
+struct SessionData: Codable, Equatable, Sendable {
     let tabs: [TabData]
     let selectedTabID: UUID?
     var layout: LayoutNode?
 }
 
-indirect enum LayoutNode: Codable, Equatable {
+indirect enum LayoutNode: Codable, Equatable, Sendable {
     case pane(PaneNodeData)
     case split(SplitNodeData)
+
+    func pruningEmptyPanes(keeping validTabIDs: Set<UUID>) -> LayoutNode? {
+        switch self {
+        case .pane(let pane):
+            let tabIDs = pane.tabIDs.filter { validTabIDs.contains($0) }
+            guard !tabIDs.isEmpty else { return nil }
+            let selection = pane.selectedTabID.flatMap { tabIDs.contains($0) ? $0 : nil }
+            return .pane(PaneNodeData(tabIDs: tabIDs, selectedTabID: selection))
+
+        case .split(let split):
+            let first = split.first.pruningEmptyPanes(keeping: validTabIDs)
+            let second = split.second.pruningEmptyPanes(keeping: validTabIDs)
+            guard let first, let second else { return first ?? second }
+            return .split(SplitNodeData(
+                orientation: split.orientation,
+                dividerPosition: split.dividerPosition,
+                first: first,
+                second: second
+            ))
+        }
+    }
 }
 
-struct PaneNodeData: Codable, Equatable {
+struct PaneNodeData: Codable, Equatable, Sendable {
     let tabIDs: [UUID]
     let selectedTabID: UUID?
-    var hasClipboard: Bool
-
-    init(tabIDs: [UUID], selectedTabID: UUID?, hasClipboard: Bool = false) {
-        self.tabIDs = tabIDs
-        self.selectedTabID = selectedTabID
-        self.hasClipboard = hasClipboard
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        tabIDs = try container.decode([UUID].self, forKey: .tabIDs)
-        selectedTabID = try container.decodeIfPresent(UUID.self, forKey: .selectedTabID)
-        hasClipboard = try container.decodeIfPresent(Bool.self, forKey: .hasClipboard) ?? false
-    }
 }
 
-struct SplitNodeData: Codable, Equatable {
+struct SplitNodeData: Codable, Equatable, Sendable {
     let orientation: String
     let dividerPosition: Double
     let first: LayoutNode

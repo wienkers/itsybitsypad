@@ -132,6 +132,7 @@ struct SplitContainerView<Content: View, EmptyContent: View>: NSViewRepresentabl
                 showSplitButtons: showSplitButtons,
                 contentViewLifecycle: contentViewLifecycle
             )
+            .id(paneState.id)
         case .split(let nestedSplitState):
             SplitContainerView(
                 splitState: nestedSplitState,
@@ -142,6 +143,7 @@ struct SplitContainerView<Content: View, EmptyContent: View>: NSViewRepresentabl
                 contentViewLifecycle: contentViewLifecycle,
                 onGeometryChange: onGeometryChange
             )
+            .id(nestedSplitState.id)
         }
     }
 

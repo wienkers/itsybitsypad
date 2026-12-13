@@ -1,5 +1,5 @@
 import XCTest
-@testable import ItsypadCore
+@testable import NotepadCore
 
 final class FileWatcherTests: XCTestCase {
     private var watcher: FileWatcher!

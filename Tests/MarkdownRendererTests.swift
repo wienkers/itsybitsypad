@@ -1,5 +1,5 @@
 import XCTest
-@testable import ItsypadCore
+@testable import NotepadCore
 
 final class MarkdownRendererTests: XCTestCase {
     private static let renderer = MarkdownRenderer()
@@ -64,10 +64,17 @@ final class MarkdownRendererTests: XCTestCase {
 
     // MARK: - HTML structure
 
-    func testRenderIncludesThemeColors() {
-        let html = Self.renderer.render(markdown: "test", theme: theme)
-        // Dark theme background is #25252c
-        XCTAssertTrue(html.contains("#25252c"), "Expected dark theme background color")
+    func testBodyUsesThemeForegroundInEachAppearance() throws {
+        for (appearance, theme, foreground) in [("dark", EditorTheme.dark, "#d4d4d4"),
+                                                ("light", EditorTheme.light, "#403e41")] {
+            let html = Self.renderer.render(markdown: "test", theme: theme)
+            let range = try XCTUnwrap(html.range(of: #"(?m)^\s*body\s*\{[^}]+\}"#, options: .regularExpression))
+            let body = html[range]
+            XCTAssertTrue(body.contains("color: \(foreground);"))
+            if body.contains("background: transparent;") {
+                XCTAssertTrue(html.contains("color-scheme: \(appearance);"))
+            }
+        }
     }
 
     func testRenderIncludesSyntaxCSS() {

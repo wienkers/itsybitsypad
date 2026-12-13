@@ -3,36 +3,82 @@ import Cocoa
 import SwiftUI
 
 private class EditorPanel: NSPanel {
+    var isSearchPresented = false
+    weak var pendingSearchReveal: EditorTextView?
+
     override var hidesOnDeactivate: Bool {
         get { false }
         set { }
     }
 
-    // Right-click anywhere the content doesn't handle → window-chrome menu (restore the
-    // hidden title-bar buttons). Best-effort; the menu-bar item is the reliable path.
-    override func rightMouseDown(with event: NSEvent) {
-        if let delegate = NSApp.delegate as? AppDelegate {
-            delegate.showWindowContextMenu(for: event, in: self)
-        } else {
-            super.rightMouseDown(with: event)
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        // SwiftUI may update the selected editor while the search field is editing.
+        guard !isSearchPresented || !(responder is EditorTextView) else { return false }
+        let accepted = super.makeFirstResponder(responder)
+        if accepted, let editor = responder as? EditorTextView, let pendingSearchReveal {
+            self.pendingSearchReveal = nil
+            if pendingSearchReveal === editor {
+                editor.scrollRangeToVisible(editor.selectedRange())
+            }
         }
+        return accepted
     }
 }
 
-/// Content container whose safe-area insets can be forced to zero, so in compact (no
-/// title bar) mode the content fills to the very top edge instead of leaving the empty
-/// strip the title bar's safe area would otherwise reserve.
-private class ContentContainerView: NSView {
-    var ignoresTopSafeArea = true {
-        didSet {
-            guard ignoresTopSafeArea != oldValue else { return }
-            needsLayout = true
-            subviews.forEach { $0.needsLayout = true }
-        }
+final class EditorContentContainer: NSView {
+    private final class Decoration: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
-    override var safeAreaInsets: NSEdgeInsets {
-        ignoresTopSafeArea ? NSEdgeInsets() : super.safeAreaInsets
+    private let backdrop = NSVisualEffectView()
+    private let tint = Decoration()
+    private let rim = Decoration()
+
+    override var safeAreaInsets: NSEdgeInsets { NSEdgeInsets() }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 16
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+
+        backdrop.material = .hudWindow
+        backdrop.blendingMode = .behindWindow
+        backdrop.state = .active
+        backdrop.autoresizingMask = [.width, .height]
+        backdrop.frame = bounds
+        addSubview(backdrop)
+
+        tint.wantsLayer = true
+        tint.autoresizingMask = [.width, .height]
+        tint.frame = bounds
+        addSubview(tint)
+
+        rim.wantsLayer = true
+        rim.layer?.cornerRadius = 16
+        rim.layer?.cornerCurve = .continuous
+        rim.layer?.borderWidth = 0.5
+        rim.autoresizingMask = [.width, .height]
+        rim.frame = bounds
+        addSubview(rim)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func addEditorContent(_ view: NSView) {
+        view.frame = bounds
+        view.autoresizingMask = [.width, .height]
+        addSubview(view, positioned: .below, relativeTo: rim)
+    }
+
+    func applyTint(_ color: NSColor, isDark: Bool) {
+        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        backdrop.isHidden = opaque
+        tint.layer?.backgroundColor = color.withAlphaComponent(opaque ? 1 : (isDark ? 0.80 : 0.82)).cgColor
+        rim.layer?.borderColor = isDark
+            ? NSColor.white.withAlphaComponent(0.14).cgColor
+            : NSColor.black.withAlphaComponent(0.08).cgColor
     }
 }
 
@@ -70,46 +116,31 @@ private class FileDropView: NSView {
     }
 }
 
-// MARK: - Toolbar identifiers
-
-private extension NSToolbarItem.Identifier {
-    static let newTab = NSToolbarItem.Identifier("newTab")
-    static let openFile = NSToolbarItem.Identifier("openFile")
-    static let saveFile = NSToolbarItem.Identifier("saveFile")
-    static let findReplace = NSToolbarItem.Identifier("findReplace")
-    static let tabSwitcher = NSToolbarItem.Identifier("tabSwitcher")
-    static let markdownPreview = NSToolbarItem.Identifier("markdownPreview")
-}
-
 @MainActor
-class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSToolbarDelegate, NSMenuDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var editorWindow: NSPanel?
     private var editorCoordinator: EditorCoordinator?
-    private var settingsWindow: NSWindow?
+    private(set) var settingsWindow: NSWindow?
     private var windowWasVisible = false
     private var workspaceObserver: Any?
     private var activationObserver: Any?
+    private var accessibilityObserver: Any?
     private var lastFrontmostBundleID: String?
     private var settingsObserver: Any?
     private var appearanceObservation: NSKeyValueObservation?
     private var recentFilesMenu: NSMenu?
-    private var isPinned = UserDefaults.standard.bool(forKey: "alwaysOnTop") {
-        didSet { UserDefaults.standard.set(isPinned, forKey: "alwaysOnTop") }
-    }
-    private var windowButtonsVisible = false
-    private weak var editorContentContainer: ContentContainerView?
-    private var markdownObserver: Any?
     private var autosaveTimer: Timer?
     private var windowKeyObservers: [Any] = []
-    private var showMarkdownPreview = false
     private var pendingFileURLs: [URL] = []
     private var tabSwitchMonitor: Any?
     private var globalSearchController: GlobalSearchController?
+    private var recentTabIDs: [TabID] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupStatusItem()
-        setupEditorWindow()
+        updateMenuBarVisibility()
+        setupEditorWindow(using: EditorCoordinator())
         setupMainMenu()
         updateDockVisibility()
 
@@ -118,11 +149,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
 
         installTabSwitchMonitor()
         setupAutosave()
-
-        // Start clipboard monitoring if enabled
-        if SettingsStore.shared.clipboardEnabled {
-            ClipboardStore.shared.startMonitoring()
-        }
 
         NotificationCenter.default.addObserver(
             self,
@@ -160,9 +186,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.applyWindowAppearance()
                 self?.updateDockVisibility()
                 self?.updateMenuBarVisibility()
+                self?.applyWindowAppearance()
             }
         }
 
@@ -174,23 +200,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
             }
         }
 
-        markdownObserver = NotificationCenter.default.addObserver(
-            forName: EditorCoordinator.markdownStateChanged,
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: nil,
             queue: .main
-        ) { [weak self] notification in
-            MainActor.assumeIsolated {
-                let isMarkdown = notification.userInfo?["isMarkdown"] as? Bool ?? false
-                let isPreviewing = notification.userInfo?["isPreviewing"] as? Bool ?? false
-                self?.updateMarkdownToolbarItem(isMarkdown: isMarkdown, isPreviewing: isPreviewing)
-            }
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyWindowAppearance() }
         }
-
-        // Notifications during EditorCoordinator.init fire before the observer above is registered,
-        // so check the initial state now.
-        if let isMarkdown = editorCoordinator?.isCurrentTabMarkdown {
-            updateMarkdownToolbarItem(isMarkdown: isMarkdown, isPreviewing: false)
-        }
+        trackTabSelection()
 
         if SettingsStore.shared.newTabOnLaunch {
             let hasEmptyTab = TabStore.shared.tabs.contains { $0.content.isEmpty && $0.fileURL == nil }
@@ -206,6 +223,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
     }
 
     @objc private func editorWindowWillClose(_ note: Notification) {
+        globalSearchController?.dismiss()
         windowWasVisible = false
         DispatchQueue.main.async { [weak self] in
             self?.updateDockVisibility()
@@ -232,9 +250,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        ClipboardStore.shared.stopMonitoring()
         editorCoordinator?.saveActiveTabCursor()
         TabStore.shared.saveSession()
+        MarkdownPreviewView.cleanupAllTempFiles()
     }
 
     func application(_ sender: NSApplication, openFile filename: String) -> Bool {
@@ -270,6 +288,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
 
         if let button = statusItem.button {
             button.image = makeMenuBarIcon()
+            button.toolTip = "Notepad"
             button.action = #selector(statusItemClicked(_:))
             button.target = self
             button.sendAction(on: [.leftMouseUp])
@@ -288,28 +307,46 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
         }
         image.size = NSSize(width: 18, height: 18)
         image.isTemplate = true
+        image.accessibilityDescription = "Notepad"
         return image
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
         if let window = editorWindow, !window.isVisible || !window.isKeyWindow {
-            showItsypad()
+            toggleWindow()
         } else {
             showMenu()
         }
     }
 
     private func showMenu() {
+        statusItem.menu = makeHUDContextMenu()
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    func makeHUDContextMenu() -> NSMenu {
         let menu = NSMenu()
 
-        let windowIsActive = editorWindow?.isKeyWindow == true
-        let toggleTitle = windowIsActive
-            ? String(localized: "statusbar.hide", defaultValue: "Hide Itsypad")
-            : String(localized: "statusbar.show", defaultValue: "Show Itsypad")
-        let toggleIcon = windowIsActive ? "macwindow.badge.minus" : "macwindow"
-        let showItem = NSMenuItem(title: toggleTitle, action: #selector(showItsypad), keyEquivalent: "")
+        let recentTitle = String(localized: "statusbar.open_recent", defaultValue: "Open recent")
+        let recentItem = NSMenuItem(title: recentTitle, action: nil, keyEquivalent: "")
+        recentItem.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
+        let recentMenu = NSMenu(title: recentTitle)
+        populateRecentFilesMenu(recentMenu)
+        recentItem.submenu = recentMenu
+        menu.addItem(recentItem)
+        menu.addItem(.separator())
+
+        let windowIsVisible = editorWindow?.isVisible == true
+        let toggleTitle = windowIsVisible
+            ? String(localized: "statusbar.hide", defaultValue: "Hide Notepad")
+            : String(localized: "statusbar.show", defaultValue: "Show Notepad")
+        let toggleIcon = windowIsVisible ? "eye.slash" : "macwindow"
+        let showItem = NSMenuItem(title: toggleTitle, action: #selector(toggleWindow), keyEquivalent: "")
         showItem.image = NSImage(systemSymbolName: toggleIcon, accessibilityDescription: nil)
         showItem.target = self
+        let menuFont = NSFont.menuFont(ofSize: 0)
+        let attributed = NSMutableAttributedString(string: toggleTitle, attributes: [.font: menuFont])
         if let keys = SettingsStore.shared.shortcutKeys {
             if keys.isTripleTap, let mod = keys.tapModifier {
                 let symbol: String
@@ -320,66 +357,54 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
                 else { symbol = "" }
                 let side = mod.hasPrefix("left-") ? " L" : mod.hasPrefix("right-") ? " R" : ""
                 let hint = "  \(String(repeating: symbol, count: modifierTapCount))\(side)"
-                let attributed = NSMutableAttributedString(string: toggleTitle)
                 attributed.append(NSAttributedString(string: hint, attributes: [
-                    .foregroundColor: NSColor.tertiaryLabelColor,
+                    .font: menuFont,
+                    .foregroundColor: NSColor.secondaryLabelColor,
                 ]))
-                showItem.attributedTitle = attributed
             } else if let char = Self.characterForKeyCode(keys.keyCode) {
                 showItem.keyEquivalent = char
                 showItem.keyEquivalentModifierMask = NSEvent.ModifierFlags(rawValue: UInt(keys.modifiers))
             }
         }
+        showItem.attributedTitle = attributed
         menu.addItem(showItem)
 
-        menu.addItem(.separator())
-
-        let settingsItem = NSMenuItem(title: String(localized: "statusbar.settings", defaultValue: "Settings..."), action: #selector(openSettings), keyEquivalent: ",")
+        let settingsTitle = String(localized: "statusbar.settings", defaultValue: "Settings…")
+            .replacingOccurrences(of: "...", with: "…")
+        let settingsItem = NSMenuItem(title: settingsTitle, action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         settingsItem.target = self
+        settingsItem.keyEquivalentModifierMask = [.command]
         menu.addItem(settingsItem)
-
-        let buttonsItem = NSMenuItem(title: windowButtonsMenuTitle(), action: #selector(toggleWindowButtons), keyEquivalent: "")
-        buttonsItem.image = NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: nil)
-        buttonsItem.target = self
-        menu.addItem(buttonsItem)
-
-        #if !APPSTORE
-        let updateItem = NSMenuItem(title: String(localized: "statusbar.check_for_updates", defaultValue: "Check for updates..."), action: #selector(checkForUpdates), keyEquivalent: "")
-        updateItem.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: nil)
-        updateItem.target = self
-        menu.addItem(updateItem)
-        #endif
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: String(localized: "statusbar.quit", defaultValue: "Quit Itsypad"), action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: String(localized: "statusbar.quit", defaultValue: "Quit Notepad"), action: #selector(quitApp), keyEquivalent: "q")
         quitItem.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
         quitItem.target = self
+        quitItem.keyEquivalentModifierMask = [.command]
         menu.addItem(quitItem)
 
-        statusItem.menu = menu
-        statusItem.button?.performClick(nil)
-        statusItem.menu = nil
+        return menu
     }
 
     // MARK: - Editor window
 
-    private func setupEditorWindow() {
-        let coordinator = EditorCoordinator()
+    @discardableResult
+    func setupEditorWindow(using coordinator: EditorCoordinator) -> NSPanel {
+        coordinator.controller.tabBarContextMenu = { [weak self] in self?.makeHUDContextMenu() }
         editorCoordinator = coordinator
 
         let rootView = BonsplitRootView(coordinator: coordinator)
         let hostingView = NSHostingView(rootView: rootView)
-        hostingView.autoresizingMask = [.width, .height]
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = .clear
 
         // Wrap hosting view in a container so FileDropView isn't a direct subview of NSHostingView
-        let contentContainer = ContentContainerView()
-        editorContentContainer = contentContainer
+        let contentContainer = EditorContentContainer()
         let dropView = FileDropView(frame: .zero)
-        dropView.autoresizingMask = [.width, .height]
-        contentContainer.addSubview(dropView)
-        contentContainer.addSubview(hostingView)
+        contentContainer.addEditorContent(dropView)
+        contentContainer.addEditorContent(hostingView)
 
         let panel = EditorPanel(
             contentRect: NSRect(x: 0, y: 0, width: 500, height: 600),
@@ -391,17 +416,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
             defer: false
         )
         panel.title = ""
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
+        panel.titlebarSeparatorStyle = .none
         panel.tabbingMode = .disallowed
         // Note: do NOT set isMovableByWindowBackground – it swallows the mouse-drag that
-        // Bonsplit uses to reorder tabs. Move the window via the (toggleable) title bar.
+        // Bonsplit uses for tabs.
         panel.isFloatingPanel = false
         panel.animationBehavior = .none   // instant show/hide – no fade flash when refocusing
         // Float above normal windows. Combined with the collection behavior below and
         // orderFrontRegardless() (see revealEditorWindow), this overlays the panel on
-        // another app's full-screen Space instead of switching Spaces. Always floating so
-        // the overlay works regardless of the (now cosmetic) Always-on-Top toggle.
+        // another app's full-screen Space instead of switching Spaces.
         panel.level = .floating
         // .canJoinAllSpaces keeps the panel on whatever Space is active (including a
         // full-screen one); .fullScreenAuxiliary permits it to draw over a full-screen app.
@@ -417,11 +445,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
         panel.setFrameAutosaveName("EditorWindow")
 
         editorWindow = panel
+        updateEditorKeyState()
 
         applyWindowAppearance()
 
         // Show window on launch (as a floating overlay; does not switch Spaces).
         revealEditorWindow()
+        return panel
     }
 
     /// Reveal the editor panel as a floating overlay on the CURRENT Space – including over
@@ -435,24 +465,34 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
         window.orderFrontRegardless()
         window.makeKey()
         updateDockVisibility()
+        updateEditorKeyState()
+    }
+
+    private func updateEditorKeyState() {
+        let isKey = isEditorWindowKey
+        guard let controller = editorCoordinator?.controller, controller.isWindowKey != isKey else { return }
+        controller.isWindowKey = isKey
     }
 
     private func applyWindowAppearance() {
-        let theme = EditorTheme.current(for: SettingsStore.shared.appearanceOverride)
-        editorWindow?.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
-
-        // Set window background to theme color so Bonsplit's tab bar picks it up
-        let blendTarget: NSColor = theme.isDark ? .white : .black
-        let tabBarBg = theme.background.blended(withFraction: 0.06, of: blendTarget) ?? theme.background
-        editorWindow?.backgroundColor = tabBarBg
+        let resolved = SyntaxHighlightCoordinator.resolvedTheme()
+        let appearance = NSAppearance(named: resolved.isDark ? .darkAqua : .aqua)
+        editorWindow?.appearance = appearance
+        settingsWindow?.appearance = appearance
+        (editorWindow?.contentView as? EditorContentContainer)?.applyTint(
+            resolved.background,
+            isDark: resolved.isDark
+        )
+        globalSearchController?.applyTheme(resolved)
     }
 
-    func toggleWindow() {
+    @objc func toggleWindow() {
         guard let window = editorWindow else { return }
 
         // Option double-tap is a pure open/close on visibility: if the panel is on screen
         // (focused or not) it hides; otherwise it shows and takes focus.
         if window.isVisible {
+            globalSearchController?.dismiss()
             windowWasVisible = false
             window.orderOut(nil)
             updateDockVisibility()
@@ -461,26 +501,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
         }
     }
 
-    func toggleClipboard() {
-        guard let window = editorWindow else { return }
-
-        if window.isKeyWindow {
-            windowWasVisible = false
-            window.orderOut(nil)
-        } else {
-            windowWasVisible = true
-            window.orderFrontRegardless()
-            window.makeKey()
-            editorCoordinator?.selectClipboardTab()
-        }
-        updateDockVisibility()
-    }
-
     /// Double-tap Command, scoped to whatever is already on screen – it never summons a
     /// hidden panel (only the configured double-tap Option does that):
-    /// - Itsy is focused → hand keyboard focus back to the previously active app.
-    /// - Itsy is visible but not focused → make it the active window.
-    /// - Itsy is hidden → do nothing.
+    /// - Notepad is focused → hand keyboard focus back to the previously active app.
+    /// - Notepad is visible but not focused → make it the active window.
+    /// - Notepad is hidden → do nothing.
     func commandTapAction() {
         guard let window = editorWindow else { return }
         if window.isKeyWindow {
@@ -490,7 +515,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
         }
     }
 
-    /// Hand keyboard focus back to the app that was active before Itsy, without hiding the
+    /// Hand keyboard focus back to the app that was active before Notepad, without hiding the
     /// (floating) panel. Re-activating that app can be a no-op if it was already frontmost,
     /// so we also order the panel out and straight back in *without* makeKey(): that drops
     /// key focus to the active app's window while keeping the panel on screen.
@@ -502,65 +527,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
         }
         window.orderOut(nil)
         window.orderFrontRegardless()
-    }
-
-    // MARK: - Window chrome (toolbar + title-bar buttons)
-
-    /// Apply the current chrome state. Compact (default): no toolbar, transparent title
-    /// bar, hidden traffic-light buttons, content filling to the top edge. Full: the
-    /// toolbar (sidebar / new / open / save / … icons) and traffic-light buttons return.
-    private func applyChrome() {
-        guard let window = editorWindow else { return }
-        let show = windowButtonsVisible
-
-        if show {
-            // Drop .fullSizeContentView so the content sits BELOW the toolbar instead of
-            // the toolbar overlaying the tabs.
-            window.styleMask.remove(.fullSizeContentView)
-            if window.toolbar == nil { window.toolbar = makeEditorToolbar() }
-        } else {
-            window.styleMask.insert(.fullSizeContentView)
-            window.toolbar = nil
-        }
-        window.standardWindowButton(.closeButton)?.isHidden = !show
-        window.standardWindowButton(.miniaturizeButton)?.isHidden = !show
-        window.standardWindowButton(.zoomButton)?.isHidden = !show
-        window.titlebarAppearsTransparent = !show
-        editorContentContainer?.ignoresTopSafeArea = !show
-        window.contentView?.layoutSubtreeIfNeeded()
-    }
-
-    private func makeEditorToolbar() -> NSToolbar {
-        let toolbar = NSToolbar(identifier: "EditorToolbar")
-        toolbar.delegate = self
-        toolbar.displayMode = .iconOnly
-        // Suppress the toolbar's native right-click menu (Icon and Text / Text Only /
-        // Customize…) – never used and it blocked re-hiding the toolbar.
-        toolbar.allowsUserCustomization = false
-        if #available(macOS 15.0, *) {
-            toolbar.allowsDisplayModeCustomization = false
-        }
-        return toolbar
-    }
-
-    @objc func toggleWindowButtons() {
-        windowButtonsVisible.toggle()
-        applyChrome()
-    }
-
-    private func windowButtonsMenuTitle() -> String {
-        windowButtonsVisible
-            ? String(localized: "menu.window.hide_chrome", defaultValue: "Hide toolbar & buttons")
-            : String(localized: "menu.window.show_chrome", defaultValue: "Show toolbar & buttons")
-    }
-
-    func showWindowContextMenu(for event: NSEvent, in window: NSWindow) {
-        guard let contentView = window.contentView else { return }
-        let menu = NSMenu()
-        let item = NSMenuItem(title: windowButtonsMenuTitle(), action: #selector(toggleWindowButtons), keyEquivalent: "")
-        item.target = self
-        menu.addItem(item)
-        NSMenu.popUpContextMenu(menu, with: event, for: contentView)
+        updateEditorKeyState()
     }
 
     private func updateDockVisibility() {
@@ -571,112 +538,55 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
         statusItem.isVisible = SettingsStore.shared.showInMenuBar
     }
 
-    // MARK: - NSToolbarDelegate
-
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        var items: [NSToolbarItem.Identifier] = [.newTab, .openFile, .saveFile, .flexibleSpace, .tabSwitcher, .space]
-        if showMarkdownPreview {
-            items.append(.markdownPreview)
-        }
-        items.append(.findReplace)
-        return items
-    }
-
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.newTab, .openFile, .saveFile, .flexibleSpace, .tabSwitcher, .space, .markdownPreview, .findReplace]
-    }
-
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        switch itemIdentifier {
-        case .tabSwitcher:
-            let menuItem = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
-            menuItem.image = NSImage(systemSymbolName: "list.bullet", accessibilityDescription: String(localized: "toolbar.tabs", defaultValue: "Tabs"))
-            menuItem.label = String(localized: "toolbar.tabs", defaultValue: "Tabs")
-            menuItem.toolTip = String(localized: "toolbar.switch_tab", defaultValue: "Switch tab")
-            menuItem.showsIndicator = true
-            menuItem.menu = buildTabSwitcherMenu()
-            return menuItem
-        default:
-            break
-        }
-
-        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-
-        switch itemIdentifier {
-        case .newTab:
-            item.image = NSImage(systemSymbolName: "plus", accessibilityDescription: String(localized: "toolbar.new_tab", defaultValue: "New tab"))
-            item.label = String(localized: "toolbar.new_tab", defaultValue: "New tab")
-            item.toolTip = String(localized: "toolbar.new_tab", defaultValue: "New tab")
-            item.target = self
-            item.action = #selector(newTabAction)
-        case .openFile:
-            item.image = NSImage(systemSymbolName: "folder", accessibilityDescription: String(localized: "toolbar.open", defaultValue: "Open"))
-            item.label = String(localized: "toolbar.open", defaultValue: "Open")
-            item.toolTip = String(localized: "toolbar.open_file", defaultValue: "Open file")
-            item.target = self
-            item.action = #selector(openFileAction)
-        case .saveFile:
-            item.image = NSImage(systemSymbolName: "square.and.arrow.down", accessibilityDescription: String(localized: "toolbar.save", defaultValue: "Save"))
-            item.label = String(localized: "toolbar.save", defaultValue: "Save")
-            item.toolTip = String(localized: "toolbar.save_file", defaultValue: "Save file")
-            item.target = self
-            item.action = #selector(saveFileAction)
-        case .markdownPreview:
-            let isPreviewing = currentSelectedTabID().flatMap { editorCoordinator?.isPreviewActive(for: $0) } ?? false
-            item.image = NSImage(systemSymbolName: isPreviewing ? "rectangle.split.2x1.fill" : "rectangle.split.2x1", accessibilityDescription: String(localized: "toolbar.preview", defaultValue: "Preview"))
-            item.label = String(localized: "toolbar.preview", defaultValue: "Preview")
-            item.toolTip = String(localized: "toolbar.toggle_preview", defaultValue: "Toggle markdown preview (⇧⌘P)")
-            item.target = self
-            item.action = #selector(togglePreviewAction)
-        case .findReplace:
-            item.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: String(localized: "toolbar.search", defaultValue: "Search"))
-            item.label = String(localized: "toolbar.search", defaultValue: "Search")
-            item.toolTip = String(localized: "toolbar.search_all_tabs", defaultValue: "Search all tabs (⇧⌘F)")
-            item.target = self
-            item.action = #selector(globalSearchAction)
-        default:
-            return nil
-        }
-
-        return item
-    }
-
     // MARK: - Settings
 
     @objc func openSettings() {
-        if let window = settingsWindow {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
+        globalSearchController?.dismiss()
+        let theme = SyntaxHighlightCoordinator.resolvedTheme()
+        let window: NSWindow
+        if let settingsWindow {
+            window = settingsWindow
+        } else {
+            window = NSWindow(
+                contentRect: NSRect(origin: .zero, size: SettingsView.idealSize),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = String(localized: "settings.title", defaultValue: "Notepad settings")
+            window.contentViewController = NSHostingController(rootView: SettingsView())
+            window.setContentSize(SettingsView.idealSize)
+            window.isReleasedWhenClosed = false
+            window.center()
+            settingsWindow = window
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(settingsWindowWillClose(_:)),
+                name: NSWindow.willCloseNotification,
+                object: window
+            )
         }
 
-        let settingsView = SettingsView()
-        let hostingController = NSHostingController(rootView: settingsView)
-
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
-            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = String(localized: "settings.title", defaultValue: "Itsypad settings")
-        window.contentViewController = hostingController
-        window.isReleasedWhenClosed = false
-
-        let toolbar = NSToolbar(identifier: "SettingsToolbar")
-        toolbar.displayMode = .iconOnly
-        window.toolbar = toolbar
-
-        window.center()
+        window.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+        window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
 
-        settingsWindow = window
+    @objc private func settingsWindowWillClose(_ notification: Notification) {
+        // Restore focus after AppKit has finished closing Settings and choosing its next key window.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.settingsWindow?.isVisible == false,
+                  let window = self.editorWindow, window.isVisible else { return }
+            window.makeKey()
+            self.restoreActiveEditorFocus()
+        }
     }
 
     // MARK: - Main menu
 
-    private func setupMainMenu() {
+    func setupMainMenu() {
         let builder = MenuBuilder(target: self)
 
         let recentMenu = NSMenu(title: String(localized: "statusbar.open_recent", defaultValue: "Open recent"))
@@ -693,16 +603,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
     }
 
     // MARK: - Menu actions
-
-    @objc private func showItsypad() {
-        toggleWindow()
-    }
-
-    #if !APPSTORE
-    @objc func checkForUpdates() {
-        UpdateChecker.check()
-    }
-    #endif
 
     @objc private func quitApp() {
         TabStore.shared.saveSession()
@@ -728,7 +628,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
     // MARK: - Autosave
 
     /// Autosave triggers: every minute, and whenever the editor window gains or loses key
-    /// focus (i.e. you switch to or from Itsy). Closing a tab autosaves via confirmCloseTab.
+    /// focus (i.e. you switch to or from Notepad). Closing a tab autosaves via confirmCloseTab.
     private func setupAutosave() {
         autosaveTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.autosaveAll() }
@@ -736,7 +636,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
         let nc = NotificationCenter.default
         for name in [NSWindow.didResignKeyNotification, NSWindow.didBecomeKeyNotification] {
             let obs = nc.addObserver(forName: name, object: editorWindow, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.autosaveAll() }
+                MainActor.assumeIsolated {
+                    self?.updateEditorKeyState()
+                    self?.autosaveAll()
+                }
             }
             windowKeyObservers.append(obs)
         }
@@ -745,6 +648,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
     private func autosaveAll() {
         editorCoordinator?.saveActiveTabCursor()
         TabStore.shared.saveAll()
+        editorCoordinator?.syncTabDirtyStates()
     }
 
     @objc func findAction(_ sender: NSMenuItem) {
@@ -774,16 +678,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
         editorCoordinator?.activeTextView()?.moveLine(.down)
     }
 
-    @objc func closeTabAction() {
-        editorCoordinator?.closeCurrentTab()
+    @objc func moveTabLeftAction() {
+        guard canNavigateEditorTabs else { return }
+        editorCoordinator?.moveTabLeft()
+    }
+
+    @objc func moveTabRightAction() {
+        guard canNavigateEditorTabs else { return }
+        editorCoordinator?.moveTabRight()
     }
 
     @objc func nextTabAction() {
+        guard canNavigateEditorTabs else { return }
         editorCoordinator?.selectNextTab()
     }
 
     @objc func previousTabAction() {
+        guard canNavigateEditorTabs else { return }
         editorCoordinator?.selectPreviousTab()
+    }
+
+    private var canNavigateEditorTabs: Bool {
+        isEditorWindowKey && globalSearchController?.isVisible != true
+    }
+
+    var isEditorWindowKey: Bool {
+        editorWindow?.isKeyWindow == true
     }
 
     @objc func focusPaneUpAction() {
@@ -796,47 +716,84 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
 
     private func installTabSwitchMonitor() {
         tabSwitchMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self,
-                  let window = event.window,
-                  window === self.editorWindow else { return event }
+            guard let self, let window = event.window, window === self.editorWindow else { return event }
+            return self.handleHUDKeyDown(event)
+        }
+    }
 
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    func handleHUDKeyDown(_ event: NSEvent) -> NSEvent? {
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if flags == [.command], event.charactersIgnoringModifiers == "," {
+            openSettings()
+            return nil
+        }
 
-            // ⌃D – close the current tab (it autosaves first). Overrides the emacs
-            // delete-forward binding inside the text view.
-            if flags == [.control], event.charactersIgnoringModifiers == "d" {
-                self.editorCoordinator?.closeCurrentTab()
+        if let search = globalSearchController, search.isVisible {
+            if event.charactersIgnoringModifiers == "\u{1B}" {
+                search.dismiss()
                 return nil
             }
-
-            // ⇧⌘ navigation: ikjl move the insertion point like arrow keys; | / _ split.
-            // (Tab switching and pane focus are ⌃⌘J/L and ⌃⌘I/K – handled as menu items.)
-            if flags.contains(.command), flags.contains(.shift),
-               !flags.contains(.control), !flags.contains(.option) {
-                switch event.charactersIgnoringModifiers {
-                // ikjl as arrow keys: move the insertion point in the focused text view.
-                case "I":
-                    return NSApp.sendAction(#selector(NSResponder.moveUp(_:)), to: nil, from: nil) ? nil : event
-                case "K":
-                    return NSApp.sendAction(#selector(NSResponder.moveDown(_:)), to: nil, from: nil) ? nil : event
-                case "J":
-                    return NSApp.sendAction(#selector(NSResponder.moveLeft(_:)), to: nil, from: nil) ? nil : event
-                case "L":
-                    return NSApp.sendAction(#selector(NSResponder.moveRight(_:)), to: nil, from: nil) ? nil : event
-                // Split panes (shifted punctuation matched here for reliability).
-                case "|":
-                    self.editorCoordinator?.splitRight()
+            if flags == [.command, .shift] {
+                switch event.charactersIgnoringModifiers?.lowercased() {
+                case "i":
+                    search.moveSelection(by: -1)
                     return nil
-                case "_":
-                    self.editorCoordinator?.splitDown()
+                case "k":
+                    search.moveSelection(by: 1)
                     return nil
                 default:
                     break
                 }
             }
-
             return event
         }
+
+        // ⌃D – close the current tab (it autosaves first). Overrides the emacs
+        // delete-forward binding inside the text view.
+        if flags == [.control], event.charactersIgnoringModifiers?.lowercased() == "d" {
+            if !event.isARepeat { editorCoordinator?.closeCurrentTab() }
+            return nil
+        }
+
+        if flags == [.command, .option] {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "j":
+                moveTabLeftAction()
+                return nil
+            case "l":
+                moveTabRightAction()
+                return nil
+            default:
+                break
+            }
+        }
+
+        // ⇧⌘ navigation: ikjl move the insertion point like arrow keys; | / _ split.
+        // (Tab switching and pane focus are ⌃⌘J/L and ⌃⌘I/K – handled as menu items.)
+        if flags == [.command, .shift] {
+            switch event.charactersIgnoringModifiers?.uppercased() {
+            // ikjl as arrow keys: move the insertion point in the focused text view.
+            case "I":
+                return NSApp.sendAction(#selector(NSResponder.moveUp(_:)), to: nil, from: nil) ? nil : event
+            case "K":
+                return NSApp.sendAction(#selector(NSResponder.moveDown(_:)), to: nil, from: nil) ? nil : event
+            case "J":
+                return NSApp.sendAction(#selector(NSResponder.moveLeft(_:)), to: nil, from: nil) ? nil : event
+            case "L":
+                return NSApp.sendAction(#selector(NSResponder.moveRight(_:)), to: nil, from: nil) ? nil : event
+            // Split panes (shifted punctuation matched here for reliability).
+            case "|":
+                editorCoordinator?.splitRight()
+                return nil
+            case "_":
+                editorCoordinator?.splitDown()
+                return nil
+            default:
+                break
+            }
+        }
+
+        return event
     }
 
     @objc func selectTabByNumber(_ sender: NSMenuItem) {
@@ -871,13 +828,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
         SettingsStore.shared.wordWrap.toggle()
     }
 
-    @objc func togglePin() {
-        // The HUD overlay is always at .floating so it can sit over full-screen apps; keep
-        // it floating regardless of the toggle. (isPinned is still tracked/persisted.)
-        isPinned.toggle()
-        editorWindow?.level = .floating
-    }
-
     @objc func togglePreviewAction() {
         editorCoordinator?.togglePreview()
     }
@@ -893,45 +843,39 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
         return editorCoordinator?.controller.selectedTab(inPane: focusedPaneId)?.id
     }
 
-    private func updateMarkdownToolbarItem(isMarkdown: Bool, isPreviewing: Bool) {
-        // HUD mode has no toolbar; just track markdown state for menu validation.
-        showMarkdownPreview = isMarkdown
-    }
-
-    private func buildTabSwitcherMenu() -> NSMenu {
-        let menu = NSMenu()
-        menu.delegate = self
-        return menu
-    }
-
-    private func updateTabSwitcherMenu(_ menu: NSMenu) {
-        menu.removeAllItems()
-        // NSMenuToolbarItem hides the first item; add a dummy so all tabs show
-        let dummy = NSMenuItem(title: String(localized: "toolbar.tabs", defaultValue: "Tabs"), action: nil, keyEquivalent: "")
-        dummy.isHidden = true
-        menu.addItem(dummy)
-        guard let coordinator = editorCoordinator else { return }
-        for entry in coordinator.tabListForMenu() {
-            let item = NSMenuItem(title: entry.title, action: #selector(switchToTab(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = entry.tabID
-            item.state = entry.isSelected ? .on : .off
-            menu.addItem(item)
+    private func trackTabSelection() {
+        let selection = withObservationTracking {
+            currentSelectedTabID()
+        } onChange: { [weak self] in
+            DispatchQueue.main.async { self?.trackTabSelection() }
+        }
+        if let selection, recentTabIDs.first != selection {
+            let openIDs = Set(editorCoordinator?.controller.allTabIds ?? [])
+            recentTabIDs.removeAll { $0 == selection || !openIDs.contains($0) }
+            recentTabIDs.insert(selection, at: 0)
         }
     }
 
-    @objc private func switchToTab(_ sender: NSMenuItem) {
-        guard let tabID = sender.representedObject as? TabID else { return }
-        editorCoordinator?.controller.selectTab(tabID)
+    private func openTabsByRecency() -> [Bonsplit.Tab] {
+        guard let controller = editorCoordinator?.controller else { return [] }
+        let openTabs = controller.allPaneIds.flatMap { controller.tabs(inPane: $0) }
+        var openByID = Dictionary(uniqueKeysWithValues: openTabs.map { ($0.id, $0) })
+        let current = currentSelectedTabID().map { [$0] } ?? []
+        return (current + recentTabIDs + openTabs.map(\.id)).compactMap { openByID.removeValue(forKey: $0) }
+    }
+
+    private func restoreActiveEditorFocus() {
+        guard let window = editorWindow,
+              let id = currentSelectedTabID(),
+              let textView = editorCoordinator?.editorState(for: id)?.textView,
+              textView.window === window, !textView.isHiddenOrHasHiddenAncestor else { return }
+        window.makeFirstResponder(textView)
     }
 
     @objc func globalSearchAction() {
-        guard let window = editorWindow else { return }
-        if !window.isVisible {
-            windowWasVisible = true
-            window.orderFrontRegardless()
-            window.makeKey()
-            updateDockVisibility()
+        guard let window = editorWindow as? EditorPanel, let editorCoordinator else { return }
+        if !window.isVisible || !window.isKeyWindow {
+            revealEditorWindow()
         }
 
         let controller: GlobalSearchController
@@ -942,25 +886,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
             controller.tabsProvider = {
                 TabStore.shared.tabs.map { GlobalSearch.Source(id: $0.id, name: $0.name, content: $0.content) }
             }
-            controller.onReveal = { [weak self] tabID, range in
-                self?.editorCoordinator?.revealMatch(tabStoreID: tabID, range: range)
+            controller.openTabsProvider = { [weak self] in self?.openTabsByRecency() ?? [] }
+            controller.onVisibilityChange = { [weak window] isVisible in window?.isSearchPresented = isVisible }
+            controller.restoreEditorFocus = { [weak self] in self?.restoreActiveEditorFocus() }
+            controller.onActivate = { [weak self, weak editorCoordinator, weak window] selection in
+                guard let editorCoordinator else { return }
+                switch selection {
+                case .tab(let id):
+                    guard editorCoordinator.controller.allTabIds.contains(id) else { return }
+                    if self?.currentSelectedTabID() != id {
+                        editorCoordinator.controller.selectTab(id)
+                    }
+                case .recentFile(let url):
+                    editorCoordinator.openFile(url: url)
+                case .match(let id, let range):
+                    editorCoordinator.revealMatch(tabStoreID: id, range: range)
+                    if let tab = self?.currentSelectedTabID(),
+                       let editor = editorCoordinator.editorState(for: tab)?.textView,
+                       window?.firstResponder !== editor {
+                        // A newly selected tab may still be mounting its scroll view.
+                        window?.pendingSearchReveal = editor
+                    }
+                }
             }
             globalSearchController = controller
         }
-        controller.toggle(over: window)
+        controller.toggle(over: window, tabBarHeight: editorCoordinator.controller.configuration.appearance.tabBarHeight)
     }
 
     // MARK: - NSMenuDelegate
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        // Tab switcher menu — rebuild dynamically each time it opens
-        if let toolbarItem = editorWindow?.toolbar?.items.first(where: { $0.itemIdentifier == .tabSwitcher }) as? NSMenuToolbarItem,
-           menu === toolbarItem.menu {
-            updateTabSwitcherMenu(menu)
-            return
-        }
-
         guard menu === recentFilesMenu else { return }
+        populateRecentFilesMenu(menu)
+    }
+
+    private func populateRecentFilesMenu(_ menu: NSMenu) {
         menu.removeAllItems()
 
         let recentURLs = NSDocumentController.shared.recentDocumentURLs
@@ -1008,14 +969,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(moveTabLeftAction), #selector(moveTabRightAction),
+             #selector(nextTabAction), #selector(previousTabAction):
+            return canNavigateEditorTabs
+        default:
+            break
+        }
         if menuItem.action == #selector(toggleLineNumbers) {
             menuItem.state = SettingsStore.shared.showLineNumbers ? .on : .off
         }
         if menuItem.action == #selector(toggleWordWrap) {
             menuItem.state = SettingsStore.shared.wordWrap ? .on : .off
-        }
-        if menuItem.action == #selector(togglePin) {
-            menuItem.state = isPinned ? .on : .off
         }
         if menuItem.action == #selector(togglePreviewAction) {
             let isMarkdown = editorCoordinator?.isCurrentTabMarkdown ?? false
@@ -1028,5 +993,4 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSTool
         }
         return true
     }
-
 }

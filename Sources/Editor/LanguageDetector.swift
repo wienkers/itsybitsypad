@@ -6,7 +6,8 @@ struct LanguageDetector {
 
     /// Dedicated HighlightJS instance for auto-detection (separate from the shared
     /// instance used by SyntaxHighlightCoordinator, since JSContext isn't thread-safe).
-    private static let hljs = HighlightJS()
+    static let queue = DispatchQueue(label: "Notepad.LanguageDetection", qos: .utility)
+    private static let hljs = HighlightJS(metadataOnly: true)
 
     private let extensionMap: [String: String] = [
         "swift": "swift",
@@ -90,46 +91,90 @@ struct LanguageDetector {
         }
     }()
 
-    struct Result {
+    private static let sourceSubset = autoDetectSubset.filter { $0 != "yaml" }
+    private static let braceDeclaration = try! NSRegularExpression(
+        pattern: #"^[ \t]*(?:(?:public|private|internal|final|open|static)[ \t]+)*(?:struct|class|enum|protocol|extension|actor|func|function)[ \t]+\w+[^\r\n{]*\{"#,
+        options: .anchorsMatchLines
+    )
+
+    struct Result: Sendable {
         let lang: String
         let confidence: Int
     }
 
     func detect(text: String, name: String?, fileURL: URL?) -> Result {
-        // Extension-based detection (strong signal)
-        let ext: String? = {
-            if let url = fileURL { return url.pathExtension.lowercased() }
-            if let name = name {
-                let parts = name.split(separator: ".")
-                return parts.count > 1 ? String(parts.last!).lowercased() : nil
-            }
-            return nil
-        }()
-
-        if let ext, let lang = extensionMap[ext] {
-            return Result(lang: lang, confidence: 100)
+        dispatchPrecondition(condition: .notOnQueue(Self.queue))
+        if let language = languageFromExtension(name: name, fileURL: fileURL) {
+            return Result(lang: language, confidence: 100)
         }
+        var result = Result(lang: "plain", confidence: 0)
+        let work = DispatchWorkItem { result = detectSample(of: text) }
+        Self.queue.async(execute: work)
+        work.wait()
+        return result
+    }
 
-        // Delegate to highlight.js auto-detection (restricted to our supported languages)
-        if let auto = Self.hljs.highlightAuto(text, subset: Self.autoDetectSubset) {
-            let isProse = Self.looksLikeProse(text)
-            let canonical = Self.hljsToCanonical[auto.language] ?? auto.language
-            let preview = String(text.prefix(80)).replacingOccurrences(of: "\n", with: "\\n")
-            NSLog("[AutoDetect] lang=%@ relevance=%d prose=%d ext=%@ text=\"%@\"",
-                  canonical, auto.relevance, isProse ? 1 : 0, ext ?? "(none)", preview)
-            let threshold = Self.relevanceThreshold[canonical] ?? Self.defaultRelevanceThreshold
-            if auto.relevance >= threshold && !isProse {
-                return Result(lang: canonical, confidence: auto.relevance)
+    func detectionWork(
+        text: String,
+        name: String?,
+        fileURL: URL?,
+        completion: @escaping @MainActor (Result) -> Void
+    ) -> DispatchWorkItem {
+        DispatchWorkItem {
+            let result: Result
+            if let language = languageFromExtension(name: name, fileURL: fileURL) {
+                result = Result(lang: language, confidence: 100)
+            } else {
+                result = detectSample(of: text)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    private func languageFromExtension(name: String?, fileURL: URL?) -> String? {
+        if let fileURL { return extensionMap[fileURL.pathExtension.lowercased()] }
+        return name.flatMap(detectFromExtension)
+    }
+
+    private func detectSample(of text: String) -> Result {
+        let sample = Self.samplePrefix(text, limit: 16_384)
+        // Retain enough lines for prose and Markdown heuristics, and bound the
+        // expensive pass over every grammar independently.
+        if !sample.isEmpty, !Self.looksLikeProse(sample) {
+            let code = Self.samplePrefix(sample, limit: 1_536)
+            let range = NSRange(location: 0, length: code.utf16.count)
+            // Typed declarations can accumulate false YAML key matches. A
+            // brace-delimited source declaration is evidence for the code grammars.
+            let subset = Self.braceDeclaration.firstMatch(in: code, range: range) == nil
+                ? Self.autoDetectSubset : Self.sourceSubset
+            if let auto = Self.hljs.autoDetectMetadata(code, subset: subset) {
+                let canonical = Self.hljsToCanonical[auto.language] ?? auto.language
+                let threshold = Self.relevanceThreshold[canonical] ?? Self.defaultRelevanceThreshold
+                if auto.relevance >= threshold {
+                    return Result(lang: canonical, confidence: auto.relevance)
+                }
             }
         }
-
-        // Markdown content detection — excluded from highlight.js auto-detect
-        // because it produces false positives, but targeted patterns are reliable.
-        if Self.looksLikeMarkdown(text) {
+        if Self.looksLikeMarkdown(sample) {
             return Result(lang: "markdown", confidence: 10)
         }
-
         return Result(lang: "plain", confidence: 0)
+    }
+
+    private static func samplePrefix(_ text: String, limit: Int) -> String {
+        let ns = text as NSString
+        guard ns.length > limit else { return text }
+        let range = NSRange(location: 0, length: limit)
+        let lastNewline = ns.rangeOfCharacter(from: .newlines, options: .backwards, range: range)
+        if lastNewline.location != NSNotFound, lastNewline.location >= limit / 2 {
+            let end = NSMaxRange(lastNewline)
+            let splitsCRLF = ns.character(at: end - 1) == 0x0D && ns.character(at: end) == 0x0A
+            return ns.substring(to: end - (splitsCRLF ? 1 : 0))
+        }
+        let boundary = ns.character(at: limit)
+        let splitsSurrogate = (0xDC00...0xDFFF).contains(boundary)
+        let splitsCRLF = boundary == 0x0A && ns.character(at: limit - 1) == 0x0D
+        return ns.substring(to: limit - (splitsSurrogate || splitsCRLF ? 1 : 0))
     }
 
     /// Returns true when text contains distinctive markdown syntax.
@@ -161,20 +206,38 @@ struct LanguageDetector {
     /// are short and punctuation-heavy.  If ≥ 30 % of non-empty lines are "long"
     /// (8+ words), we treat the text as prose and skip highlight.js auto-detection.
     private static func looksLikeProse(_ text: String) -> Bool {
-        let lines = text.components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        guard lines.count >= 3 else {
-            NSLog("[AutoDetect] prose=NO (only %d non-empty lines, need 3+)", lines.count)
-            return false
+        var lines = 0
+        var longLines = 0
+        var words = 0
+        var inWord = false
+        var hasBrace = false
+        var semicolons = 0
+
+        func finishLine() {
+            if words > 0 { lines += 1 }
+            if words >= 8, !hasBrace, semicolons < 2 { longLines += 1 }
         }
-        let longLines = lines.filter { $0.split(separator: " ").count >= 8 }.count
-        let ratio = Double(longLines) / Double(lines.count)
-        let result = ratio >= 0.3
-        NSLog("[AutoDetect] prose=%@ lines=%d longLines=%d ratio=%.1f%% wordCounts=%@",
-              result ? "YES" : "NO", lines.count, longLines, ratio * 100,
-              lines.prefix(10).map { "\($0.split(separator: " ").count)" }.joined(separator: ","))
-        return result
+
+        for scalar in text.unicodeScalars {
+            if CharacterSet.newlines.contains(scalar) {
+                finishLine()
+                words = 0
+                inWord = false
+                hasBrace = false
+                semicolons = 0
+            } else if CharacterSet.whitespaces.contains(scalar) {
+                inWord = false
+            } else {
+                if scalar == "{" || scalar == "}" { hasBrace = true }
+                if scalar == ";" { semicolons += 1 }
+                if !inWord {
+                    words += 1
+                    inWord = true
+                }
+            }
+        }
+        finishLine()
+        return lines >= 3 && longLines * 10 >= lines * 3
     }
 
     func detectFromExtension(name: String) -> String? {

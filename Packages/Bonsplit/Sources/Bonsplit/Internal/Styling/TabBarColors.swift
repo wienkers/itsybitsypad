@@ -1,72 +1,46 @@
-import SwiftUI
 import AppKit
+import SwiftUI
 
-/// Native macOS colors for the tab bar, with optional overrides
-enum TabBarColors {
-    // MARK: - Tab Bar Background
-
-    static var barBackground: Color {
-        if let color = BonsplitTheme.shared.barBackground { return Color(nsColor: color) }
-        return Color(nsColor: .windowBackgroundColor)
+public enum TabBarColors {
+    public static func silverActiveTint(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(white: 0.88).opacity(0.19)
+            : Color(white: 0.46).opacity(0.15)
     }
 
-    static var barMaterial: Material {
-        .bar
+    public static func silverActiveRim(for colorScheme: ColorScheme) -> LinearGradient {
+        LinearGradient(
+            colors: colorScheme == .dark
+                ? [.white.opacity(0.30), .white.opacity(0.08)]
+                : [Color(white: 0.35).opacity(0.18), .black.opacity(0.16)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
     }
 
-    // MARK: - Tab States
-
-    static var activeTabBackground: Color {
-        if let color = BonsplitTheme.shared.activeTabBackground { return Color(nsColor: color) }
-        return Color(nsColor: .controlBackgroundColor)
+    public static func silverPassiveTint(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? .white.opacity(0.06) : .black.opacity(0.045)
     }
 
-    static var hoveredTabBackground: Color {
-        if let color = BonsplitTheme.shared.activeTabBackground {
-            return Color(nsColor: color).opacity(0.5)
-        }
-        return Color(nsColor: .controlBackgroundColor).opacity(0.5)
+    public static func silverPassiveRim(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? .white.opacity(0.12) : .black.opacity(0.08)
     }
-
-    static var inactiveTabBackground: Color {
-        if let color = BonsplitTheme.shared.activeTabBackground {
-            return Color(nsColor: color.blended(withFraction: 0.06, of: .white) ?? color)
-        }
-        return .clear
-    }
-
-    // MARK: - Text Colors
 
     static var activeText: Color {
         Color(nsColor: .labelColor)
     }
 
-    static var inactiveText: Color {
+    public static var inactiveText: Color {
         Color(nsColor: .secondaryLabelColor)
     }
 
-    // MARK: - Borders & Indicators
-
-    static var separator: Color {
-        if let color = BonsplitTheme.shared.separator { return Color(nsColor: color) }
-        return Color(nsColor: .separatorColor)
-    }
-
-    static var dropIndicator: Color {
-        Color.accentColor
-    }
-
-    static var focusRing: Color {
-        Color.accentColor.opacity(0.5)
-    }
-
-    static var dirtyIndicator: Color {
-        Color(nsColor: .labelColor).opacity(0.6)
-    }
-
-    // MARK: - Shadows
-
-    static var tabShadow: Color {
-        Color.black.opacity(0.08)
+    static func hoverFill(for colorScheme: ColorScheme, reduceTransparency: Bool) -> Color {
+        let opacity: Double
+        if reduceTransparency {
+            opacity = colorScheme == .dark ? 0.09 : 0.08
+        } else {
+            opacity = colorScheme == .dark ? 0.06 : 0.05
+        }
+        return Color.primary.opacity(opacity)
     }
 }

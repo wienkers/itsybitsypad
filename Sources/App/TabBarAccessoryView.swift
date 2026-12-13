@@ -1,71 +1,148 @@
-import SwiftUI
+import AppKit
 import Bonsplit
+import SwiftUI
 
-/// The controls injected at the trailing (far-right) edge of every pane's tab bar,
-/// left to right: toggle markdown preview, global search.
-///
-/// Wired into Bonsplit via `BonsplitController.tabBarTrailingAccessory`. Search is
-/// window-global and dispatches through the responder chain to `AppDelegate`; the
-/// markdown toggle operates on the focused pane's selected tab via the coordinator.
 struct TabBarAccessoryView: View {
     let coordinator: EditorCoordinator
-
-    /// Bumped on `markdownStateChanged` so the preview button refreshes when language
-    /// detection lands after a tab is opened (tab/pane switches refresh via @Observable).
-    @State private var markdownStateTick = 0
-
-    private var focusedTabID: TabID? {
-        guard let paneId = coordinator.controller.focusedPaneId else { return nil }
-        return coordinator.controller.selectedTab(inPane: paneId)?.id
-    }
-
-    private var isMarkdown: Bool {
-        _ = markdownStateTick
-        return coordinator.isCurrentTabMarkdown
-    }
-
-    private var isPreviewing: Bool {
-        _ = markdownStateTick
-        guard let id = focusedTabID else { return false }
-        return coordinator.isPreviewActive(for: id)
-    }
+    let paneID: PaneID
 
     var body: some View {
-        HStack(spacing: 2) {
-            accessoryButton(
-                systemImage: isPreviewing ? "rectangle.split.2x1.fill" : "rectangle.split.2x1",
-                help: String(localized: "toolbar.toggle_markdown_preview", defaultValue: "Toggle markdown preview")
-            ) {
-                coordinator.togglePreview()
-            }
-            .disabled(!isMarkdown)
+        if coordinator.controller.isTopTrailingPane(paneID) {
+            GlassEffectContainer {
+                HStack(spacing: 2) {
+                    accessoryButton(
+                        systemImage: "folder",
+                        title: String(localized: "toolbar.open_file", defaultValue: "Open file")
+                    ) {
+                        coordinator.openFile()
+                    }
 
-            accessoryButton(
-                systemImage: "magnifyingglass",
-                help: String(localized: "toolbar.search", defaultValue: "Search")
-            ) {
-                NSApp.sendAction(#selector(AppDelegate.globalSearchAction), to: nil, from: nil)
+                    accessoryButton(
+                        systemImage: "plus",
+                        title: String(localized: "toolbar.new_tab", defaultValue: "New tab")
+                    ) {
+                        coordinator.newTab()
+                    }
+                }
+                .padding(.horizontal, 3)
+                .glassEffect(.regular.interactive(), in: Capsule())
+                .overlay {
+                    AccessoryContextMenuSurface(
+                        isTopTrailing: { [weak controller = coordinator.controller, paneID] in
+                            controller?.isTopTrailingPane(paneID) == true
+                        },
+                        makeMenu: { [weak controller = coordinator.controller] in
+                            controller?.tabBarContextMenu?()
+                        }
+                    )
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
+                }
             }
-        }
-        .padding(.horizontal, 6)
-        .onReceive(NotificationCenter.default.publisher(for: EditorCoordinator.markdownStateChanged)) { _ in
-            markdownStateTick &+= 1
+            .padding(.leading, 4)
+            .padding(.trailing, 6)
         }
     }
 
-    @ViewBuilder
     private func accessoryButton(
         systemImage: String,
-        help: String,
+        title: String,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        Button {
+            if coordinator.controller.focusedPaneId == nil {
+                coordinator.controller.focusPane(paneID)
+            }
+            action()
+        } label: {
             Image(systemName: systemImage)
                 .font(.system(size: 12))
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
+                .frame(width: 26, height: 26)
+                .contentShape(Circle())
         }
         .buttonStyle(.borderless)
-        .help(help)
+        .accessibilityLabel(Text(title))
+        .help(title)
+    }
+}
+
+struct AccessoryContextMenuSurface: NSViewRepresentable {
+    let isTopTrailing: () -> Bool
+    let makeMenu: () -> NSMenu?
+
+    func makeNSView(context: Context) -> MenuSurface { MenuSurface() }
+
+    func updateNSView(_ view: MenuSurface, context: Context) {
+        view.isTopTrailing = isTopTrailing
+        view.makeMenu = makeMenu
+    }
+
+    static func dismantleNSView(_ view: MenuSurface, coordinator: ()) {
+        view.removeMonitor()
+    }
+
+    final class MenuSurface: NSView {
+        var isTopTrailing: (() -> Bool)?
+        var makeMenu: (() -> NSMenu?)?
+        private var monitor: Any?
+
+        deinit { removeMonitor() }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeMonitor()
+            guard window != nil else { return }
+            // Handle contextual clicks before either SwiftUI button receives them.
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) {
+                [weak self] event in
+                guard let self else { return event }
+                return self.handleContextClick(event, in: event.window) { menu, point in
+                    if event.window == nil {
+                        menu.popUp(positioning: nil, at: point, in: self)
+                    } else {
+                        NSMenu.popUpContextMenu(menu, with: event, for: self)
+                    }
+                }
+            }
+        }
+
+        func handleContextClick(
+            _ event: NSEvent,
+            in eventWindow: NSWindow?,
+            mouseLocation: @autoclosure () -> NSPoint = NSEvent.mouseLocation,
+            isFrontmost: (NSWindow, NSPoint) -> Bool = { window, point in
+                window.windowNumber > 0 && NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == window.windowNumber
+            },
+            present: (NSMenu, NSPoint) -> Void
+        ) -> NSEvent? {
+            guard let window, isTopTrailing?() == true, !isHiddenOrHasHiddenAncestor,
+                  event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+            else { return event }
+
+            let windowPoint: NSPoint
+            if eventWindow === window {
+                windowPoint = event.locationInWindow
+            } else if eventWindow == nil, window.isVisible {
+                let screenPoint = mouseLocation()
+                guard isFrontmost(window, screenPoint) else { return event }
+                windowPoint = window.convertPoint(fromScreen: screenPoint)
+            } else {
+                return event
+            }
+
+            let hitRect = bounds.intersection(visibleRect)
+            let point = convert(windowPoint, from: nil)
+            guard !hitRect.isEmpty, hitRect.contains(point), let menu = makeMenu?() else { return event }
+            present(menu, point)
+            return nil
+        }
+
+        func removeMonitor() {
+            guard let monitor else { return }
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
     }
 }

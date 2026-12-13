@@ -22,6 +22,7 @@ struct SplitNodeView<Content: View, EmptyContent: View>: View {
                 showSplitButtons: showSplitButtons,
                 contentViewLifecycle: contentViewLifecycle
             )
+            .id(paneState.id)
 
         case .split(let splitState):
             SplitContainerView(
@@ -33,6 +34,7 @@ struct SplitNodeView<Content: View, EmptyContent: View>: View {
                 contentViewLifecycle: contentViewLifecycle,
                 onGeometryChange: onGeometryChange
             )
+            .id(splitState.id)
         }
     }
 }

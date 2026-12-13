@@ -13,6 +13,9 @@ final class PaneState: Identifiable {
     @ObservationIgnored
     var hostingViewCache: [UUID: CursorPassthroughHostingView<AnyView>] = [:]
 
+    @ObservationIgnored
+    weak var hostingContentContainer: NSView?
+
     init(
         id: PaneID = PaneID(),
         tabs: [TabItem] = [],

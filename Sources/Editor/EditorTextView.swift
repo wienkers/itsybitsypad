@@ -10,57 +10,122 @@ final class EditorTextView: NSTextView {
 
     // MARK: - Current line highlight
 
-    private var highlightView: NSView?
+    private var lastDrawnLineHighlightRect: NSRect?
 
-    func updateLineHighlight() {
-        guard SettingsStore.shared.highlightCurrentLine else {
-            highlightView?.isHidden = true
-            return
+    func currentLineHighlightRect() -> NSRect? {
+        let selection = selectedRange()
+        guard SettingsStore.shared.highlightCurrentLine, window?.isKeyWindow == true,
+              window?.firstResponder === self, selection.length == 0,
+              let layoutManager, let storage = textStorage else {
+            return nil
         }
 
-        guard let layoutManager else { return }
+        let ns = storage.mutableString
+        let location = min(selection.location, storage.length)
+        let lineFont = font ?? .monospacedSystemFont(ofSize: 14, weight: .regular)
 
-        let ns = string as NSString
-        let sel = selectedRange()
-        let location = min(sel.location, ns.length)
-
-        var lineRect: NSRect
-
+        var rect = NSRect.null
         if ns.length == 0 {
-            lineRect = NSRect(x: 0, y: textContainerOrigin.y, width: bounds.width, height: font?.pointSize ?? 14)
-        } else if location == ns.length, ns.character(at: ns.length - 1) == 0x0A {
-            let extra = layoutManager.extraLineFragmentRect
-            guard extra.height > 0 else { return }
-            lineRect = extra
-            lineRect.origin.y += textContainerOrigin.y
+            rect = layoutManager.extraLineFragmentRect
+            if rect.height <= 0 {
+                rect = NSRect(x: 0, y: 0, width: bounds.width,
+                              height: layoutManager.defaultLineHeight(for: lineFont))
+            }
+        } else if location == ns.length, Self.isLineBreak(ns.character(at: location - 1)) {
+            let lastCharacter = NSRange(location: location - 1, length: 1)
+            layoutManager.ensureLayout(forCharacterRange: lastCharacter)
+            rect = layoutManager.extraLineFragmentRect
+            if rect.height <= 0 {
+                let glyphs = layoutManager.glyphRange(forCharacterRange: lastCharacter, actualCharacterRange: nil)
+                guard glyphs.length > 0 else { return nil }
+                let previous = layoutManager.lineFragmentRect(forGlyphAt: NSMaxRange(glyphs) - 1,
+                                                               effectiveRange: nil)
+                rect = NSRect(x: 0, y: previous.maxY, width: bounds.width,
+                              height: layoutManager.defaultLineHeight(for: lineFont))
+            }
         } else {
             let lineRange = ns.lineRange(for: NSRange(location: location, length: 0))
-            let lineGlyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
-            lineRect = .null
-            layoutManager.enumerateLineFragments(forGlyphRange: lineGlyphRange) { fragRect, _, _, _, _ in
-                lineRect = lineRect.union(fragRect)
+            layoutManager.ensureLayout(forCharacterRange: lineRange)
+            let glyphs = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
+            layoutManager.enumerateLineFragments(forGlyphRange: glyphs) { fragment, _, _, _, _ in
+                rect = rect.union(fragment)
             }
-            guard !lineRect.isNull else { return }
-            lineRect.origin.y += textContainerOrigin.y
         }
+        guard !rect.isNull else { return nil }
 
-        lineRect.origin.x = bounds.minX
-        lineRect.size.width = bounds.width
-
-        if highlightView == nil {
-            let v = NSView()
-            v.wantsLayer = true
-            v.layer?.backgroundColor = NSColor.selectedTextBackgroundColor.withAlphaComponent(0.12).cgColor
-            addSubview(v, positioned: .below, relativeTo: nil)
-            highlightView = v
-        }
-
-        highlightView?.frame = lineRect
-        highlightView?.layer?.backgroundColor = NSColor.selectedTextBackgroundColor.withAlphaComponent(0.12).cgColor
-        highlightView?.isHidden = false
+        let minX = min(bounds.minX, visibleRect.minX)
+        let maxX = max(bounds.maxX, visibleRect.maxX)
+        rect.origin.x = minX
+        rect.origin.y += textContainerOrigin.y
+        rect.size.width = maxX - minX
+        return rect
     }
 
+    static func isLineBreak(_ codeUnit: UInt16) -> Bool {
+        [0x0A, 0x0D, 0x0085, 0x2028, 0x2029].contains(codeUnit)
+    }
+
+    override func drawBackground(in rect: NSRect) {
+        if let band = currentLineHighlightRect() {
+            let dirtyBand = band.intersection(rect)
+            if !dirtyBand.isNull, !dirtyBand.isEmpty {
+                let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let color = (isDark ? NSColor.white : NSColor.black).withAlphaComponent(isDark ? 0.055 : 0.04)
+                color.setFill()
+                dirtyBand.fill(using: .sourceOver)
+                lastDrawnLineHighlightRect = band
+            }
+        }
+        super.drawBackground(in: rect)
+    }
+
+    func updateLineHighlight() {
+        let band = currentLineHighlightRect()
+        guard band != lastDrawnLineHighlightRect else { return }
+        hideLineHighlight()
+        if let band { setNeedsDisplay(band) }
+    }
+
+    private func hideLineHighlight() {
+        if let previous = lastDrawnLineHighlightRect {
+            setNeedsDisplay(previous)
+            lastDrawnLineHighlightRect = nil
+        }
+    }
+
+    func invalidateLineHighlight() {
+        hideLineHighlight()
+        if let band = currentLineHighlightRect() { setNeedsDisplay(band) }
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let didBecome = super.becomeFirstResponder()
+        if didBecome { DispatchQueue.main.async { [weak self] in self?.updateLineHighlight() } }
+        return didBecome
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let didResign = super.resignFirstResponder()
+        if didResign { hideLineHighlight() }
+        return didResign
+    }
+
+    override func layout() {
+        super.layout()
+        updateLineHighlight()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = frame.size != newSize
+        super.setFrameSize(newSize)
+        if changed { invalidateLineHighlight() }
+    }
+
+    @objc private func windowKeyStatusChanged() { invalidateLineHighlight() }
+
     var onTextChange: ((String) -> Void)?
+    var shouldClaimFocus: (() -> Bool)?
+    var initialScrollRange: NSRange?
     var isActiveTab: Bool = true
 
     private var listsAllowed: Bool {
@@ -83,6 +148,15 @@ final class EditorTextView: NSTextView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        let center = NotificationCenter.default
+        let keyNotifications: [Notification.Name] = [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification]
+        for name in keyNotifications {
+            center.removeObserver(self, name: name, object: nil)
+            if let window {
+                center.addObserver(self, selector: #selector(windowKeyStatusChanged), name: name, object: window)
+            }
+        }
+        invalidateLineHighlight()
         registerForDraggedTypes([.fileURL])
         updateLinkTrackingArea()
     }
@@ -191,25 +265,53 @@ final class EditorTextView: NSTextView {
 
     override func didChangeText() {
         super.didChangeText()
-        if wrapsLines, let layoutManager, let textContainer {
-            let t0 = CFAbsoluteTimeGetCurrent()
-            // Only force layout for visible region — full-document ensureLayout is O(n) and blocks the main thread
-            let visibleRect = self.visibleRect.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
-            let glyphRange = layoutManager.glyphRange(forBoundingRectWithoutAdditionalLayout: visibleRect, in: textContainer)
-            let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
-            // Extend slightly past visible to avoid flicker during fast scrolling
-            let end = min(charRange.location + charRange.length + 2000, (string as NSString).length)
-            layoutManager.ensureLayout(forCharacterRange: NSRange(location: charRange.location, length: end - charRange.location))
-            // Invalidate from the top of the visible region downward so deleted-line
-            // ghost pixels are cleared without a full-view repaint.
-            let dirtyRect = NSRect(x: bounds.minX, y: visibleRect.minY + textContainerOrigin.y,
-                                   width: bounds.width, height: bounds.maxY - (visibleRect.minY + textContainerOrigin.y))
-            setNeedsDisplay(dirtyRect)
-            let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000
-            if elapsed > 4 {
-                NSLog("[Perf] didChangeText ensureLayout: %.1fms (range %d-%d of %d)", elapsed, charRange.location, end, (string as NSString).length)
-            }
+        let viewport = visibleRect
+        if window != nil, wrapsLines, !viewport.isEmpty, let layoutManager, let textContainer {
+            let containerViewport = viewport.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
+            layoutManager.ensureLayout(forBoundingRect: containerViewport, in: textContainer)
+            setNeedsDisplay(viewport)
         }
+        invalidateLineHighlight()
+    }
+
+    private static func lineBounds(at location: Int, in ns: NSString) -> (lineRange: NSRange, contentsRange: NSRange) {
+        var start = 0
+        var end = 0
+        var contentsEnd = 0
+        ns.getLineStart(&start, end: &end, contentsEnd: &contentsEnd, for: NSRange(location: location, length: 0))
+        return (
+            NSRange(location: start, length: end - start),
+            NSRange(location: start, length: contentsEnd - start)
+        )
+    }
+
+    private static func transformLines(
+        in blockRange: NSRange,
+        of ns: NSString,
+        transform: (String) -> String
+    ) -> (replacement: String, trailingSeparatorLength: Int) {
+        if blockRange.length == 0 {
+            let transformed = transform("")
+            return (transformed, 0)
+        }
+        var result = ""
+        var pos = blockRange.location
+        let blockEnd = NSMaxRange(blockRange)
+        var lastEndingLen = 0
+        while pos < blockEnd {
+            var start = 0
+            var end = 0
+            var contentsEnd = 0
+            ns.getLineStart(&start, end: &end, contentsEnd: &contentsEnd, for: NSRange(location: pos, length: 0))
+            let clampedContentsEnd = min(contentsEnd, blockEnd)
+            let clampedEnd = min(end, blockEnd)
+            let body = ns.substring(with: NSRange(location: start, length: clampedContentsEnd - start))
+            let ending = ns.substring(with: NSRange(location: clampedContentsEnd, length: clampedEnd - clampedContentsEnd))
+            result += transform(body) + ending
+            lastEndingLen = clampedEnd - clampedContentsEnd
+            pos = max(pos + 1, clampedEnd)
+        }
+        return (result, lastEndingLen)
     }
 
     // MARK: - Line editing
@@ -224,10 +326,19 @@ final class EditorTextView: NSTextView {
 
         // If this is the last line with no trailing newline, also remove the newline that
         // precedes it so we don't leave a dangling blank line above.
-        if NSMaxRange(lineRange) == ns.length,
-           lineRange.location > 0,
-           ns.character(at: lineRange.location - 1) == 0x0A {
-            lineRange = NSRange(location: lineRange.location - 1, length: lineRange.length + 1)
+        if NSMaxRange(lineRange) == ns.length, lineRange.location > 0 {
+            let prevUnit = ns.character(at: lineRange.location - 1)
+            let breakLen: Int
+            if prevUnit == 0x0A, lineRange.location >= 2, ns.character(at: lineRange.location - 2) == 0x0D {
+                breakLen = 2
+            } else if prevUnit == 0x0A || prevUnit == 0x0D || prevUnit == 0x0085 || prevUnit == 0x2028 || prevUnit == 0x2029 {
+                breakLen = 1
+            } else {
+                breakLen = 0
+            }
+            if breakLen > 0 {
+                lineRange = NSRange(location: lineRange.location - breakLen, length: lineRange.length + breakLen)
+            }
         }
 
         guard shouldChangeText(in: lineRange, replacementString: "") else { return }
@@ -240,7 +351,43 @@ final class EditorTextView: NSTextView {
 
     // MARK: - Typing helpers
 
+    private var updatingMarkedText = false
+
+    var isComposingText: Bool { updatingMarkedText || hasMarkedText() }
+
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let wasUpdating = updatingMarkedText
+        updatingMarkedText = true
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        updatingMarkedText = wasUpdating
+        finishMarkedTextIfNeeded()
+    }
+
+    override func unmarkText() {
+        let hadMarkedText = hasMarkedText()
+        let wasUpdating = updatingMarkedText
+        updatingMarkedText = true
+        super.unmarkText()
+        updatingMarkedText = wasUpdating
+        if hadMarkedText { finishMarkedTextIfNeeded() }
+    }
+
+    private func finishMarkedTextIfNeeded() {
+        guard !isComposingText, let coordinator = delegate as? SyntaxHighlightCoordinator else { return }
+        coordinator.scheduleHighlightIfNeeded()
+        coordinator.sanitiseTypingAttributes(in: self)
+    }
+
     override func insertText(_ insertString: Any, replacementRange: NSRange) {
+        if isComposingText {
+            let wasUpdating = updatingMarkedText
+            updatingMarkedText = true
+            super.insertText(insertString, replacementRange: replacementRange)
+            updatingMarkedText = wasUpdating
+            finishMarkedTextIfNeeded()
+            return
+        }
+        (delegate as? SyntaxHighlightCoordinator)?.sanitiseTypingAttributes(in: self)
         guard let s = insertString as? String else {
             super.insertText(insertString, replacementRange: replacementRange)
             return
@@ -259,7 +406,7 @@ final class EditorTextView: NSTextView {
             if listsAllowed, let match = ListHelper.parseLine(currentLine), ListHelper.isKindEnabled(match.kind) {
                 if ListHelper.isEmptyItem(currentLine, match: match) {
                     // Empty list item — remove prefix, exit list mode
-                    let prefixRange = NSRange(location: lineRange.location, length: currentLine.count)
+                    let prefixRange = NSRange(location: lineRange.location, length: currentLine.utf16.count)
                     if shouldChangeText(in: prefixRange, replacementString: "") {
                         textStorage?.replaceCharacters(in: prefixRange, with: "")
                         didChangeText()
@@ -287,28 +434,27 @@ final class EditorTextView: NSTextView {
             }
             // On a list line, indent the whole line instead of inserting a tab
             let ns = string as NSString
-            let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
-            let lineText = ns.substring(with: lineRange)
-            let cleanLine = lineText.hasSuffix("\n") ? String(lineText.dropLast()) : lineText
+            let (lineRange, contentsRange) = Self.lineBounds(at: sel.location, in: ns)
+            let cleanLine = ns.substring(with: contentsRange)
             if listsAllowed, let listMatch = ListHelper.parseLine(cleanLine), ListHelper.isKindEnabled(listMatch.kind) {
                 let indent = SettingsStore.shared.indentString
                 if case .ordered(let n) = listMatch.kind, n != 1 {
                     // Indent and reset number to 1 (new sub-list)
                     let numStr = "\(n)"
-                    let prefixLen = listMatch.indent.count + numStr.count
+                    let prefixLen = listMatch.indent.utf16.count + numStr.utf16.count
                     let replaceRange = NSRange(location: lineRange.location, length: prefixLen)
                     let replacement = listMatch.indent + indent + "1"
                     if shouldChangeText(in: replaceRange, replacementString: replacement) {
                         textStorage?.replaceCharacters(in: replaceRange, with: replacement)
                         didChangeText()
-                        setSelectedRange(NSRange(location: sel.location + replacement.count - prefixLen, length: 0))
+                        setSelectedRange(NSRange(location: sel.location + replacement.utf16.count - prefixLen, length: 0))
                     }
                 } else {
                     let insertRange = NSRange(location: lineRange.location, length: 0)
                     if shouldChangeText(in: insertRange, replacementString: indent) {
                         textStorage?.replaceCharacters(in: insertRange, with: indent)
                         didChangeText()
-                        setSelectedRange(NSRange(location: sel.location + indent.count, length: 0))
+                        setSelectedRange(NSRange(location: sel.location + indent.utf16.count, length: 0))
                     }
                 }
                 return
@@ -334,18 +480,17 @@ final class EditorTextView: NSTextView {
         }
 
         let ns = string as NSString
-        let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
+        let (lineRange, contentsRange) = Self.lineBounds(at: sel.location, in: ns)
         let columnOffset = sel.location - lineRange.location
 
         // Check if cursor is at content start of a list item — remove the prefix
-        let lineText = ns.substring(with: lineRange)
-        let cleanLine = lineText.hasSuffix("\n") ? String(lineText.dropLast()) : lineText
+        let cleanLine = ns.substring(with: contentsRange)
         if listsAllowed, let match = ListHelper.parseLine(cleanLine), ListHelper.isKindEnabled(match.kind), columnOffset == match.contentStart {
             let prefixRange = NSRange(location: lineRange.location, length: match.contentStart)
             if shouldChangeText(in: prefixRange, replacementString: match.indent) {
                 textStorage?.replaceCharacters(in: prefixRange, with: match.indent)
                 didChangeText()
-                setSelectedRange(NSRange(location: lineRange.location + match.indent.count, length: 0))
+                setSelectedRange(NSRange(location: lineRange.location + match.indent.utf16.count, length: 0))
             }
             return
         }
@@ -390,23 +535,14 @@ final class EditorTextView: NSTextView {
         let ns = string as NSString
         let sel = selectedRange()
         let lineRange = ns.lineRange(for: sel)
-
-        var newText = ""
-        var addedChars = 0
-        ns.substring(with: lineRange).enumerateLines { line, _ in
-            newText += indent + line + "\n"
-            addedChars += indent.count
-        }
-        // Remove trailing newline if original didn't end with one
-        if lineRange.location + lineRange.length <= ns.length,
-           !ns.substring(with: lineRange).hasSuffix("\n") {
-            newText = String(newText.dropLast())
+        let (newText, _) = Self.transformLines(in: lineRange, of: ns) { line in
+            indent + line
         }
 
         if shouldChangeText(in: lineRange, replacementString: newText) {
             textStorage?.replaceCharacters(in: lineRange, with: newText)
             didChangeText()
-            setSelectedRange(NSRange(location: lineRange.location, length: newText.count))
+            setSelectedRange(NSRange(location: lineRange.location, length: newText.utf16.count))
         }
     }
 
@@ -415,15 +551,15 @@ final class EditorTextView: NSTextView {
         let width = store.tabWidth
         let ns = string as NSString
         let sel = selectedRange()
-        let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
-        let line = ns.substring(with: lineRange)
+        let (lineRange, contentsRange) = Self.lineBounds(at: sel.location, in: ns)
+        let line = ns.substring(with: contentsRange)
 
         let toRemove: Int
         if line.hasPrefix("\t") {
             toRemove = 1
         } else {
             let spaces = line.prefix { $0 == " " }
-            toRemove = min(spaces.count, width)
+            toRemove = min(spaces.utf16.count, width)
         }
         guard toRemove > 0 else { return }
 
@@ -441,26 +577,19 @@ final class EditorTextView: NSTextView {
         let ns = string as NSString
         let sel = selectedRange()
         let lineRange = ns.lineRange(for: sel)
-
-        var newText = ""
-        ns.substring(with: lineRange).enumerateLines { line, _ in
+        let (newText, _) = Self.transformLines(in: lineRange, of: ns) { line in
             if line.hasPrefix("\t") {
-                newText += String(line.dropFirst()) + "\n"
-            } else {
-                let spaces = line.prefix { $0 == " " }
-                let toRemove = min(spaces.count, width)
-                newText += String(line.dropFirst(toRemove)) + "\n"
+                return String(line.dropFirst())
             }
-        }
-        if lineRange.location + lineRange.length <= ns.length,
-           !ns.substring(with: lineRange).hasSuffix("\n") {
-            newText = String(newText.dropLast())
+            let spaces = line.prefix { $0 == " " }
+            let toRemove = min(spaces.count, width)
+            return String(line.dropFirst(toRemove))
         }
 
         if shouldChangeText(in: lineRange, replacementString: newText) {
             textStorage?.replaceCharacters(in: lineRange, with: newText)
             didChangeText()
-            setSelectedRange(NSRange(location: lineRange.location, length: newText.count))
+            setSelectedRange(NSRange(location: lineRange.location, length: newText.utf16.count))
         }
     }
 
@@ -547,22 +676,19 @@ final class EditorTextView: NSTextView {
         let ns = string as NSString
         guard charIndex < ns.length else { return false }
 
-        let lineRange = ns.lineRange(for: NSRange(location: charIndex, length: 0))
-        let lineText = ns.substring(with: lineRange)
-        let cleanLine = lineText.hasSuffix("\n") ? String(lineText.dropLast()) : lineText
+        let (_, contentsRange) = Self.lineBounds(at: charIndex, in: ns)
+        let cleanLine = ns.substring(with: contentsRange)
 
-        guard let match = ListHelper.parseLine(cleanLine) else { return false }
-        guard match.kind == .unchecked || match.kind == .checked else { return false }
+        guard let match = ListHelper.parseLine(cleanLine),
+              match.kind == .unchecked || match.kind == .checked else { return false }
 
-        // Check if click is in the bracket region "[ ]" or "[x]"
-        let bracketStart = lineRange.location + match.contentStart - 4 // "[ ] " → bracket starts 4 chars before content
-        let bracketEnd = bracketStart + 3 // 3 chars: "[", " "/" x", "]"
-        guard charIndex >= bracketStart && charIndex < bracketEnd else { return false }
+        // Check if click is in the 3-ASCII-unit bracket region "[ ]" or "[x]"
+        let bracketRange = NSRange(location: contentsRange.location + match.contentStart - 4, length: 3)
+        guard NSLocationInRange(charIndex, bracketRange) else { return false }
 
-        let toggled = ListHelper.toggleCheckbox(in: cleanLine)
-        let replaceRange = NSRange(location: lineRange.location, length: cleanLine.count)
-        if shouldChangeText(in: replaceRange, replacementString: toggled) {
-            textStorage?.replaceCharacters(in: replaceRange, with: toggled)
+        let replacement = match.kind == .unchecked ? "[x]" : "[ ]"
+        if shouldChangeText(in: bracketRange, replacementString: replacement) {
+            textStorage?.replaceCharacters(in: bracketRange, with: replacement)
             didChangeText()
         }
         return true
@@ -571,18 +697,18 @@ final class EditorTextView: NSTextView {
     private func toggleCheckbox() {
         let ns = string as NSString
         let sel = selectedRange()
-        let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
-        let lineText = ns.substring(with: lineRange)
-        let cleanLine = lineText.hasSuffix("\n") ? String(lineText.dropLast()) : lineText
+        let (_, contentsRange) = Self.lineBounds(at: sel.location, in: ns)
+        let cleanLine = ns.substring(with: contentsRange)
 
-        let toggled = ListHelper.toggleCheckbox(in: cleanLine)
-        guard toggled != cleanLine else { return }
+        guard let match = ListHelper.parseLine(cleanLine),
+              match.kind == .unchecked || match.kind == .checked else { return }
 
-        let replaceRange = NSRange(location: lineRange.location, length: cleanLine.count)
-        if shouldChangeText(in: replaceRange, replacementString: toggled) {
-            textStorage?.replaceCharacters(in: replaceRange, with: toggled)
+        let bracketRange = NSRange(location: contentsRange.location + match.contentStart - 4, length: 3)
+        let replacement = match.kind == .unchecked ? "[x]" : "[ ]"
+        if shouldChangeText(in: bracketRange, replacementString: replacement) {
+            textStorage?.replaceCharacters(in: bracketRange, with: replacement)
             didChangeText()
-            let safeLoc = min(sel.location, lineRange.location + toggled.count)
+            let safeLoc = min(sel.location, (string as NSString).length)
             setSelectedRange(NSRange(location: safeLoc, length: 0))
         }
     }
@@ -592,37 +718,32 @@ final class EditorTextView: NSTextView {
         let ns = string as NSString
         let sel = selectedRange()
         let lineRange = ns.lineRange(for: sel)
-
-        var newLines: [String] = []
-        let blockText = ns.substring(with: lineRange)
-        blockText.enumerateLines { line, _ in
-            newLines.append(ListHelper.toggleChecklist(line: line))
+        let (newText, trailingSeparatorLength) = Self.transformLines(in: lineRange, of: ns) { line in
+            ListHelper.toggleChecklist(line: line)
         }
-
-        var newText = newLines.joined(separator: "\n")
-        if blockText.hasSuffix("\n") { newText += "\n" }
 
         if shouldChangeText(in: lineRange, replacementString: newText) {
             textStorage?.replaceCharacters(in: lineRange, with: newText)
             didChangeText()
-            setSelectedRange(NSRange(location: lineRange.location, length: newText.count - (blockText.hasSuffix("\n") ? 1 : 0)))
+            setSelectedRange(NSRange(
+                location: lineRange.location,
+                length: max(0, newText.utf16.count - trailingSeparatorLength)
+            ))
         }
     }
 
     func moveLine(_ direction: MoveDirection) {
-        let ns = string as NSString
+        guard let storage = textStorage else { return }
+        let text = storage.mutableString
         let sel = selectedRange()
-        let lineRange = ns.lineRange(for: NSRange(location: sel.location, length: 0))
+        let lineRange = text.lineRange(for: NSRange(location: sel.location, length: 0))
+        guard let edit = ListHelper.lineMove(in: text, lineRange: lineRange, direction: direction),
+              shouldChangeText(in: edit.range, replacementString: edit.replacement) else { return }
 
-        guard let result = ListHelper.swapLines(string, lineRange: lineRange, direction: direction) else { return }
-
-        let fullRange = NSRange(location: 0, length: ns.length)
-        if shouldChangeText(in: fullRange, replacementString: result.newText) {
-            textStorage?.replaceCharacters(in: fullRange, with: result.newText)
-            didChangeText()
-            let cursorOffset = sel.location - lineRange.location
-            setSelectedRange(NSRange(location: result.newSelection.location + cursorOffset, length: 0))
-        }
+        storage.replaceCharacters(in: edit.range, with: edit.replacement)
+        didChangeText()
+        let offset = min(sel.location - lineRange.location, edit.selection.length)
+        setSelectedRange(NSRange(location: edit.selection.location + offset, length: 0))
     }
 
     // MARK: - Duplicate line (Cmd+D)
@@ -630,24 +751,29 @@ final class EditorTextView: NSTextView {
     private func duplicateLine() {
         let ns = string as NSString
         let sel = selectedRange()
-        let lineRange = ns.lineRange(for: sel)
+        var lineStart = 0
+        var lineEnd = 0
+        var contentsEnd = 0
+        ns.getLineStart(&lineStart, end: &lineEnd, contentsEnd: &contentsEnd, for: sel)
+        let lineRange = NSRange(location: lineStart, length: lineEnd - lineStart)
         let lineText = ns.substring(with: lineRange)
 
-        let insertAt: Int
+        let insertAt = NSMaxRange(lineRange)
         let insertion: String
-        if lineText.hasSuffix("\n") {
-            insertAt = lineRange.location + lineRange.length
+        if contentsEnd < lineEnd {
             insertion = lineText
         } else {
-            insertAt = lineRange.location + lineRange.length
-            insertion = "\n" + lineText
+            let usesCRLF = lineStart >= 2
+                && ns.character(at: lineStart - 2) == 0x0D
+                && ns.character(at: lineStart - 1) == 0x0A
+            insertion = (usesCRLF ? "\r\n" : "\n") + lineText
         }
 
         let insertRange = NSRange(location: insertAt, length: 0)
         if shouldChangeText(in: insertRange, replacementString: insertion) {
             textStorage?.replaceCharacters(in: insertRange, with: insertion)
             didChangeText()
-            let newCursorPos = sel.location + insertion.count
+            let newCursorPos = sel.location + insertion.utf16.count
             setSelectedRange(NSRange(location: newCursorPos, length: sel.length))
         }
     }

@@ -1,5 +1,5 @@
 import XCTest
-@testable import ItsypadCore
+@testable import NotepadCore
 
 final class SettingsStoreTests: XCTestCase {
     private var store: SettingsStore!
@@ -8,7 +8,7 @@ final class SettingsStoreTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        suiteName = "com.nickustinov.itsypad.test.\(UUID().uuidString)"
+        suiteName = "com.wienkers.notepad.test.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suiteName)!
         store = SettingsStore(defaults: defaults)
     }
@@ -23,7 +23,7 @@ final class SettingsStoreTests: XCTestCase {
     // MARK: - Default values
 
     func testDefaultShortcut() {
-        XCTAssertEqual(store.shortcut, "⌥⌥⌥ L")
+        XCTAssertEqual(store.shortcut, "⌥⌥ L")
     }
 
     func testDefaultEditorFontName() {
@@ -68,14 +68,6 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(store.shortcutKeys?.tapModifier, "left-option")
     }
 
-    func testDefaultClipboardShortcut() {
-        XCTAssertEqual(store.clipboardShortcut, "")
-    }
-
-    func testDefaultClipboardShortcutKeys() {
-        XCTAssertNil(store.clipboardShortcutKeys)
-    }
-
     func testDefaultClickableLinks() {
         XCTAssertTrue(store.clickableLinks)
     }
@@ -86,26 +78,6 @@ final class SettingsStoreTests: XCTestCase {
 
     func testDefaultLetterSpacing() {
         XCTAssertEqual(store.letterSpacing, 0.0)
-    }
-
-    func testDefaultIcloudSync() {
-        XCTAssertTrue(store.icloudSync)
-    }
-
-    func testDefaultClipboardViewMode() {
-        XCTAssertEqual(store.clipboardViewMode, "grid")
-    }
-
-    func testDefaultClipboardPreviewLines() {
-        XCTAssertEqual(store.clipboardPreviewLines, 5)
-    }
-
-    func testDefaultClipboardFontSize() {
-        XCTAssertEqual(store.clipboardFontSize, 11)
-    }
-
-    func testDefaultClipboardAutoDelete() {
-        XCTAssertEqual(store.clipboardAutoDelete, "never")
     }
 
     // MARK: - Setting persistence
@@ -123,31 +95,6 @@ final class SettingsStoreTests: XCTestCase {
     func testEditorFontSizePersistsToDefaults() {
         store.editorFontSize = 16
         XCTAssertEqual(defaults.double(forKey: "editorFontSize"), 16)
-    }
-
-    func testIcloudSyncPersistsToDefaults() {
-        store.setICloudSync(true)
-        XCTAssertTrue(defaults.bool(forKey: "icloudSync"))
-    }
-
-    func testClipboardViewModePersistsToDefaults() {
-        store.clipboardViewMode = "panels"
-        XCTAssertEqual(defaults.string(forKey: "clipboardViewMode"), "panels")
-    }
-
-    func testClipboardPreviewLinesPersistsToDefaults() {
-        store.clipboardPreviewLines = 10
-        XCTAssertEqual(defaults.integer(forKey: "clipboardPreviewLines"), 10)
-    }
-
-    func testClipboardFontSizePersistsToDefaults() {
-        store.clipboardFontSize = 14
-        XCTAssertEqual(defaults.double(forKey: "clipboardFontSize"), 14)
-    }
-
-    func testClipboardAutoDeletePersistsToDefaults() {
-        store.clipboardAutoDelete = "7d"
-        XCTAssertEqual(defaults.string(forKey: "clipboardAutoDelete"), "7d")
     }
 
     func testClickableLinksPersistsToDefaults() {
@@ -183,7 +130,7 @@ final class SettingsStoreTests: XCTestCase {
     // MARK: - Load from pre-populated defaults
 
     func testLoadFromPrePopulatedDefaults() {
-        let preSuiteName = "com.nickustinov.itsypad.test.\(UUID().uuidString)"
+        let preSuiteName = "com.wienkers.notepad.test.\(UUID().uuidString)"
         let preDefaults = UserDefaults(suiteName: preSuiteName)!
         preDefaults.set("Menlo", forKey: "editorFontName")
         preDefaults.set(18.0, forKey: "editorFontSize")
@@ -194,10 +141,6 @@ final class SettingsStoreTests: XCTestCase {
         preDefaults.set(false, forKey: "clickableLinks")
         preDefaults.set(1.4, forKey: "lineSpacing")
         preDefaults.set(1.5, forKey: "letterSpacing")
-        preDefaults.set("panels", forKey: "clipboardViewMode")
-        preDefaults.set(12, forKey: "clipboardPreviewLines")
-        preDefaults.set(16.0, forKey: "clipboardFontSize")
-        preDefaults.set("14d", forKey: "clipboardAutoDelete")
 
         let preStore = SettingsStore(defaults: preDefaults)
         XCTAssertEqual(preStore.editorFontName, "Menlo")
@@ -209,10 +152,6 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertFalse(preStore.clickableLinks)
         XCTAssertEqual(preStore.lineSpacing, 1.4)
         XCTAssertEqual(preStore.letterSpacing, 1.5)
-        XCTAssertEqual(preStore.clipboardViewMode, "panels")
-        XCTAssertEqual(preStore.clipboardPreviewLines, 12)
-        XCTAssertEqual(preStore.clipboardFontSize, 16)
-        XCTAssertEqual(preStore.clipboardAutoDelete, "14d")
 
         preDefaults.removePersistentDomain(forName: preSuiteName)
     }

@@ -1,5 +1,5 @@
 #if SWIFT_PACKAGE
-import ItsypadCore
+import NotepadCore
 #endif
 
 launchApp()

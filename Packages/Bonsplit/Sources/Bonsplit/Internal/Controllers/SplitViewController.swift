@@ -193,11 +193,8 @@ final class SplitViewController {
             rootNode = newRoot
         }
 
-        // Focus the sibling or first available pane
-        if let siblingPaneId {
-            focusedPaneId = siblingPaneId
-        } else if let firstPane = rootNode.allPaneIds.first {
-            focusedPaneId = firstPane
+        if focusedPaneId == paneId {
+            focusedPaneId = siblingPaneId ?? rootNode.allPaneIds.first
         }
     }
 

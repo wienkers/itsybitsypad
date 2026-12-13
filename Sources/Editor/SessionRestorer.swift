@@ -11,144 +11,82 @@ struct SessionRestorer {
     let controller: BonsplitController
     let tabStore: TabStore
     let createEditorState: (TabData) -> EditorState
+    var watchFile: ((URL, UUID) -> Void)? = nil
 
     @MainActor
     func restore() -> SessionRestoreResult {
-        let tabsByID = Dictionary(tabStore.tabs.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+        let tabsByID = Dictionary(tabStore.tabs.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let savedSelection = tabStore.selectedTabID
+        var result = SessionRestoreResult(tabIDMap: [:], reverseMap: [:], editorStates: [:])
+        let rootPane = controller.focusedPaneId
+        var paneSelections: [UUID] = []
 
-        var result: SessionRestoreResult
-        if let layout = tabStore.savedLayout {
-            result = restoreWithLayout(layout, tabsByID: tabsByID)
-        } else {
-            result = restoreWithoutLayout(tabsByID: tabsByID)
+        if let layout = tabStore.savedLayout, let rootPane {
+            restoreNode(layout, inPane: rootPane, tabsByID: tabsByID, result: &result, selections: &paneSelections)
+
+            DispatchQueue.main.async {
+                restoreDividerPositions(saved: layout, current: controller.treeSnapshot())
+            }
+        }
+
+        // Also recover tabs absent from an older or incomplete saved layout.
+        for tab in tabStore.tabs where result.tabIDMap[tab.id] == nil {
+            register(tab, inPane: rootPane, result: &result)
+        }
+
+        for storeID in paneSelections {
+            if let tab = result.tabIDMap[storeID] { controller.selectTab(tab) }
+        }
+        if let savedSelection, let selected = result.tabIDMap[savedSelection] {
+            if tabStore.savedLayout == nil {
+                controller.selectTab(selected)
+            } else if let pane = controller.allPaneIds.first(where: { pane in
+                controller.tabs(inPane: pane).contains(where: { $0.id == selected })
+            }) {
+                if let current = controller.selectedTab(inPane: pane),
+                   let id = result.reverseMap[current.id], paneSelections.contains(id) {
+                    controller.focusPane(pane)
+                } else {
+                    controller.selectTab(selected)
+                }
+            }
+        }
+
+        for pane in controller.allPaneIds {
+            guard let selected = controller.selectedTab(inPane: pane),
+                  let id = result.reverseMap[selected.id], let tab = tabsByID[id] else { continue }
+            result.editorStates[selected.id] = createEditorState(tab)
         }
 
         return result
     }
 
     @MainActor
-    private func restoreWithoutLayout(tabsByID: [UUID: TabData]) -> SessionRestoreResult {
-        var tabIDMap: [UUID: TabID] = [:]
-        var reverseMap: [TabID: UUID] = [:]
-        var editorStates: [TabID: EditorState] = [:]
-
-        for tab in tabStore.tabs {
-            if let bonsplitTabID = controller.createTab(
-                title: tab.name,
-                icon: nil,
-                isDirty: tab.isDirty,
-                isPinned: tab.isPinned
-            ) {
-                tabIDMap[tab.id] = bonsplitTabID
-                reverseMap[bonsplitTabID] = tab.id
-                editorStates[bonsplitTabID] = createEditorState(tab)
-            }
-        }
-
-        return SessionRestoreResult(tabIDMap: tabIDMap, reverseMap: reverseMap, editorStates: editorStates)
+    private func register(_ tab: TabData, inPane pane: PaneID?, result: inout SessionRestoreResult) {
+        let showsModifiedDot = tab.fileURL != nil && tab.isDirty
+        guard let id = controller.createTab(title: tab.name, icon: nil, isDirty: showsModifiedDot, inPane: pane) else { return }
+        result.tabIDMap[tab.id] = id
+        result.reverseMap[id] = tab.id
+        if let url = tab.fileURL { watchFile?(url, tab.id) }
     }
 
     @MainActor
-    private func restoreWithLayout(_ layout: LayoutNode, tabsByID: [UUID: TabData]) -> SessionRestoreResult {
-        var tabIDMap: [UUID: TabID] = [:]
-        var reverseMap: [TabID: UUID] = [:]
-        var editorStates: [TabID: EditorState] = [:]
-
-        guard let rootPane = controller.focusedPaneId else {
-            return SessionRestoreResult(tabIDMap: tabIDMap, reverseMap: reverseMap, editorStates: editorStates)
-        }
-
-        var paneSelections: [(PaneID, UUID)] = []
-
-        restoreNode(
-            layout, inPane: rootPane, tabsByID: tabsByID,
-            paneSelections: &paneSelections,
-            tabIDMap: &tabIDMap, reverseMap: &reverseMap, editorStates: &editorStates
-        )
-
-        // Create any tabs that weren't in the layout (safety net)
-        let restoredIDs = Set(tabIDMap.keys)
-        for tab in tabStore.tabs where !restoredIDs.contains(tab.id) {
-            if let bonsplitTabID = controller.createTab(
-                title: tab.name,
-                icon: nil,
-                isDirty: tab.isDirty,
-                isPinned: tab.isPinned
-            ) {
-                tabIDMap[tab.id] = bonsplitTabID
-                reverseMap[bonsplitTabID] = tab.id
-                editorStates[bonsplitTabID] = createEditorState(tab)
-            }
-        }
-
-        // Restore per-pane selections
-        for (paneID, tabStoreID) in paneSelections {
-            if let bonsplitID = tabIDMap[tabStoreID] {
-                controller.selectTab(bonsplitID)
-            }
-            _ = paneID
-        }
-
-        // Restore divider positions after layout pass
-        let savedLayout = layout
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                let newTree = self.controller.treeSnapshot()
-                self.restoreDividerPositions(saved: savedLayout, current: newTree)
-            }
-        }
-
-        return SessionRestoreResult(tabIDMap: tabIDMap, reverseMap: reverseMap, editorStates: editorStates)
-    }
-
-    @MainActor
-    @discardableResult
     private func restoreNode(
-        _ node: LayoutNode,
-        inPane pane: PaneID,
-        tabsByID: [UUID: TabData],
-        paneSelections: inout [(PaneID, UUID)],
-        tabIDMap: inout [UUID: TabID],
-        reverseMap: inout [TabID: UUID],
-        editorStates: inout [TabID: EditorState]
-    ) -> PaneID {
+        _ node: LayoutNode, inPane pane: PaneID, tabsByID: [UUID: TabData],
+        result: inout SessionRestoreResult, selections: inout [UUID]
+    ) {
         switch node {
         case .pane(let data):
             for tabID in data.tabIDs {
-                guard let tab = tabsByID[tabID] else { continue }
-                if let bonsplitTabID = controller.createTab(
-                    title: tab.name,
-                    icon: nil,
-                    isDirty: tab.isDirty,
-                    isPinned: tab.isPinned,
-                    inPane: pane
-                ) {
-                    tabIDMap[tab.id] = bonsplitTabID
-                    reverseMap[bonsplitTabID] = tab.id
-                    editorStates[bonsplitTabID] = createEditorState(tab)
-                }
+                if let tab = tabsByID[tabID] { register(tab, inPane: pane, result: &result) }
             }
-            if let selectedID = data.selectedTabID {
-                paneSelections.append((pane, selectedID))
-            }
-            return pane
+            if let selected = data.selectedTabID { selections.append(selected) }
 
         case .split(let data):
             let orientation: SplitOrientation = data.orientation == "vertical" ? .vertical : .horizontal
-
-            restoreNode(data.first, inPane: pane, tabsByID: tabsByID, paneSelections: &paneSelections,
-                        tabIDMap: &tabIDMap, reverseMap: &reverseMap, editorStates: &editorStates)
-
-            guard let newPane = controller.splitPane(pane, orientation: orientation) else {
-                restoreNode(data.second, inPane: pane, tabsByID: tabsByID, paneSelections: &paneSelections,
-                            tabIDMap: &tabIDMap, reverseMap: &reverseMap, editorStates: &editorStates)
-                return pane
-            }
-
-            restoreNode(data.second, inPane: newPane, tabsByID: tabsByID, paneSelections: &paneSelections,
-                        tabIDMap: &tabIDMap, reverseMap: &reverseMap, editorStates: &editorStates)
-
-            return pane
+            let sibling = controller.splitPane(pane, orientation: orientation) ?? pane
+            restoreNode(data.first, inPane: pane, tabsByID: tabsByID, result: &result, selections: &selections)
+            restoreNode(data.second, inPane: sibling, tabsByID: tabsByID, result: &result, selections: &selections)
         }
     }
 

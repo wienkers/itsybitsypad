@@ -1,10 +1,9 @@
-name: itsypad
+name: Notepad
 options:
-  bundleIdPrefix: com.nickustinov
-  knownRegions: [en, es, fr, de, ru, ja, zh-Hans, zh-Hant, ko, pt-BR, it, pl, Base]
+  bundleIdPrefix: com.wienkers
   deploymentTarget:
-    macOS: "14.0"
-  xcodeVersion: "16.0"
+    macOS: "26.0"
+  xcodeVersion: "26.0"
   generateEmptyDirectories: false
 
 configs:
@@ -15,32 +14,34 @@ configs:
 
 settings:
   base:
-    DEVELOPMENT_TEAM: R892A93W42
     CODE_SIGN_STYLE: Automatic
     CODE_SIGN_IDENTITY: "Apple Development"
+  configs:
+    Debug:
+      CODE_SIGN_IDENTITY: "-"
 
 packages:
   Bonsplit:
     path: Packages/Bonsplit
 
 schemes:
-  itsypad:
+  Notepad:
     build:
       targets:
-        itsypad: all
-        ItsypadTests: [test]
+        Notepad: all
+        NotepadTests: [test]
     run:
       config: Debug
     test:
       config: Debug
       targets:
-        - ItsypadTests
+        - NotepadTests
     archive:
       config: Release
-  itsypad-appstore:
+  Notepad-AppStore:
     build:
       targets:
-        itsypad: all
+        Notepad: all
     run:
       config: Debug-AppStore
     test:
@@ -49,15 +50,15 @@ schemes:
       config: Release-AppStore
 
 targets:
-  itsypad:
+  Notepad:
     type: application
     platform: macOS
     sources:
       - path: Sources
         excludes:
           - Info.plist
-          - itsypad.entitlements
-          - itsypad-direct.entitlements
+          - notepad.entitlements
+          - notepad-direct.entitlements
       - path: Executable
     dependencies:
       - package: Bonsplit
@@ -65,10 +66,12 @@ targets:
     info:
       path: Sources/Info.plist
       properties:
+        CFBundleDisplayName: $(PRODUCT_NAME)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSPrincipalClass: NSApplication
         LSApplicationCategoryType: public.app-category.productivity
+        LSMinimumSystemVersion: "26.0"
         ITSAppUsesNonExemptEncryption: false
         CFBundleDocumentTypes:
           - CFBundleTypeName: All Files
@@ -82,42 +85,42 @@ targets:
               - public.content
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.nickustinov.itsypad
-        PRODUCT_NAME: Itsypad
-        PRODUCT_MODULE_NAME: ItsypadCore
+        PRODUCT_BUNDLE_IDENTIFIER: com.wienkers.notepad
+        PRODUCT_NAME: Notepad
+        PRODUCT_MODULE_NAME: NotepadCore
         MARKETING_VERSION: "1.16.0"
         CURRENT_PROJECT_VERSION: "1160"
-        CODE_SIGN_ENTITLEMENTS: Sources/itsypad.entitlements
+        CODE_SIGN_ENTITLEMENTS: Sources/notepad.entitlements
         CODE_SIGN_ALLOW_ENTITLEMENTS_MODIFICATION: true
         SWIFT_EMIT_LOC_STRINGS: "YES"
-        SWIFT_VERSION: "5.9"
-        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        SWIFT_VERSION: "5.0"
+        MACOSX_DEPLOYMENT_TARGET: "26.0"
         LD_RUNPATH_SEARCH_PATHS: "@executable_path/../Frameworks"
         ENABLE_HARDENED_RUNTIME: true
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        INFOPLIST_KEY_CFBundleDisplayName: Itsypad
+        INFOPLIST_KEY_CFBundleDisplayName: Notepad
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
       configs:
         Debug:
-          CODE_SIGN_ENTITLEMENTS: Sources/itsypad-direct.entitlements
+          CODE_SIGN_ENTITLEMENTS: Sources/notepad-direct.entitlements
         Release:
-          CODE_SIGN_ENTITLEMENTS: Sources/itsypad-direct.entitlements
+          CODE_SIGN_ENTITLEMENTS: Sources/notepad-direct.entitlements
         Debug-AppStore:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: APPSTORE
         Release-AppStore:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: APPSTORE
 
-  ItsypadTests:
+  NotepadTests:
     type: bundle.unit-test
     platform: macOS
     sources:
       - path: Tests
     dependencies:
-      - target: itsypad
+      - target: Notepad
     settings:
       base:
-        SWIFT_VERSION: "5.9"
-        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        SWIFT_VERSION: "5.0"
+        MACOSX_DEPLOYMENT_TARGET: "26.0"
         GENERATE_INFOPLIST_FILE: true
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Itsypad.app/Contents/MacOS/Itsypad"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Notepad.app/Contents/MacOS/Notepad"
         BUNDLE_LOADER: "$(TEST_HOST)"

@@ -1,40 +1,87 @@
 import Cocoa
+import Combine
 import SwiftUI
 import Bonsplit
 
 @Observable
 final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     let controller: BonsplitController
-    private let tabStore = TabStore.shared
+    private let tabStore: TabStore
     private let fileWatcher = FileWatcher()
 
     private var tabIDMap: [UUID: TabID] = [:]
     private var reverseMap: [TabID: UUID] = [:]
-    private var editorStates: [TabID: EditorState] = [:]
-    private(set) var clipboardTabID: TabID?
-    private var isRemovingClipboardTab = false
+    @ObservationIgnored private var editorStates: [TabID: EditorState] = [:]
     private var isClosingConfirmedTab = false
 
     private var previousBonsplitTabID: TabID?
     private var isRestoringLayout = false
     private var settingsObserver: Any?
     private var fileDropObserver: Any?
-    private var cloudMergeObserver: Any?
     private var editorFocusObserver: Any?
+    @ObservationIgnored private var restoredDirtyStateObservation: AnyCancellable?
 
     private let previewManager = MarkdownPreviewManager()
     private var previewRevision = 0
+    private var editorSettings = EditorSettings(SettingsStore.shared)
+
+    private struct EditorSettings: Equatable {
+        let font: NSFont
+        let showGutter: Bool
+        let wraps: Bool
+        let highlightLine: Bool
+        let spellChecking: Bool
+        let appearance: Bool
+        let syntaxTheme: String
+        let tabWidth: Int
+        let lineSpacing: Double
+        let letterSpacing: Double
+        let bulletLists: Bool
+        let numberedLists: Bool
+        let checklists: Bool
+        let clickableLinks: Bool
+
+        init(_ settings: SettingsStore) {
+            font = settings.editorFont
+            showGutter = settings.showLineNumbers
+            wraps = settings.wordWrap
+            highlightLine = settings.highlightCurrentLine
+            spellChecking = settings.spellChecking
+            appearance = EditorTheme.current(for: settings.appearanceOverride).isDark
+            syntaxTheme = settings.syntaxTheme
+            tabWidth = settings.tabWidth
+            lineSpacing = settings.lineSpacing
+            letterSpacing = settings.letterSpacing
+            bulletLists = settings.bulletListsEnabled
+            numberedLists = settings.numberedListsEnabled
+            checklists = settings.checklistsEnabled
+            clickableLinks = settings.clickableLinks
+        }
+
+        func formattingDiffers(from other: Self) -> Bool {
+            font != other.font || tabWidth != other.tabWidth || lineSpacing != other.lineSpacing
+                || letterSpacing != other.letterSpacing || bulletLists != other.bulletLists
+                || numberedLists != other.numberedLists || checklists != other.checklists
+                || clickableLinks != other.clickableLinks
+        }
+    }
 
     @MainActor
-    init() {
+    init(tabStore: TabStore = .shared) {
+        self.tabStore = tabStore
         var config = BonsplitConfiguration.default
         config.allowSplits = true
         config.allowTabReordering = false
         config.allowCrossPaneTabMove = false
+        // Bonsplit creates a host on first selection and retains it while the tab stays open.
         config.contentViewLifecycle = .keepAllAlive
         config.allowCloseLastPane = false
+        config.allowCloseTabs = false
         config.newTabPosition = .end
-        config.appearance.tabBarHeight = 28
+        config.appearance.tabBarHeight = 34
+        config.appearance.tabMinWidth = 48
+        config.appearance.tabMaxWidth = 170
+        config.appearance.tabSpacing = 4
 
         controller = BonsplitController(configuration: config)
 
@@ -45,29 +92,21 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
 
         controller.delegate = self
 
-        // Trailing tab-bar controls: toggle sidebar, markdown preview, search.
+        // Trailing tab-bar controls: open file and new tab.
         // Weak capture: the controller is owned by this coordinator, so a strong
         // capture here would form a retain cycle.
-        controller.tabBarTrailingAccessory = { [weak self] _ in
+        controller.tabBarTrailingAccessory = { [weak self] paneID in
             guard let self else { return AnyView(EmptyView()) }
-            return AnyView(TabBarAccessoryView(coordinator: self))
+            return AnyView(TabBarAccessoryView(coordinator: self, paneID: paneID))
         }
 
-        applyBonsplitTheme()
         restoreSession()
+        reconcileRestoredFiles()
+        applyBonsplitTheme()
 
         tabStore.onLanguageDetected = { [weak self] tabID, language in
             MainActor.assumeIsolated {
-                guard let self, let bonsplitID = self.tabIDMap[tabID] else { return }
-                self.highlighterForTab(bonsplitID)?.language = language
-
-                if let state = self.editorStates[bonsplitID] {
-                    EditorStateFactory.applySpellChecking(textView: state.textView, language: language)
-                }
-
-                self.previewManager.exitIfNotMarkdown(for: bonsplitID, language: language)
-
-                self.postMarkdownState(for: bonsplitID)
+                self?.applyLanguage(language, tabStoreID: tabID)
             }
         }
 
@@ -94,17 +133,6 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
             }
         }
 
-        cloudMergeObserver = NotificationCenter.default.addObserver(
-            forName: TabStore.cloudTabsMerged,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            MainActor.assumeIsolated {
-                guard let result = notification.userInfo?["result"] as? TabStore.CloudMergeResult else { return }
-                self?.handleCloudMerge(result)
-            }
-        }
-
         editorFocusObserver = NotificationCenter.default.addObserver(
             forName: EditorTextView.didReceiveClickNotification,
             object: nil,
@@ -114,11 +142,6 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
                 guard let textView = notification.object as? EditorTextView else { return }
                 self?.handleEditorFocused(textView)
             }
-        }
-
-        // Start sync engine if enabled (deferred so init completes first)
-        DispatchQueue.main.async {
-            CloudSyncEngine.shared.startIfEnabled()
         }
     }
 
@@ -130,9 +153,6 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         if let observer = fileDropObserver {
             NotificationCenter.default.removeObserver(observer)
         }
-        if let observer = cloudMergeObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
         if let observer = editorFocusObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -142,40 +162,21 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
 
     @MainActor
     private func restoreSession() {
-        let savedSelectedID = tabStore.selectedTabID
-
-        isRestoringLayout = tabStore.savedLayout != nil
+        isRestoringLayout = true
+        defer { isRestoringLayout = false }
         let restorer = SessionRestorer(
             controller: controller,
             tabStore: tabStore,
-            createEditorState: { [self] tab in self.createEditorState(for: tab) }
+            createEditorState: { [self] tab in self.createEditorState(for: tab) },
+            watchFile: { [weak self] url, id in self?.startWatching(url: url, tabID: id) }
         )
         let result = restorer.restore()
-        isRestoringLayout = false
-
         tabIDMap = result.tabIDMap
         reverseMap = result.reverseMap
         editorStates = result.editorStates
-        refreshCSSTheme()
-
-        // Create clipboard tab in the pane it was saved in (or last pane as fallback)
-        if SettingsStore.shared.clipboardEnabled {
-            let clipboardPane = LayoutSerializer.findClipboardPane(in: tabStore.savedLayout, controller: controller) ?? controller.allPaneIds.last
-            if let clipTabID = controller.createTab(title: "Clipboard", icon: "clipboardIcon", isClosable: false, isPinned: true, inPane: clipboardPane) {
-                clipboardTabID = clipTabID
-            }
-        }
-
-        // Restore the original selection
-        tabStore.selectedTabID = savedSelectedID
-        if let selectedID = savedSelectedID,
-           let bonsplitID = tabIDMap[selectedID] {
-            controller.selectTab(bonsplitID)
-            previousBonsplitTabID = bonsplitID
-        } else if let firstTab = tabStore.tabs.first,
-                  let bonsplitID = tabIDMap[firstTab.id] {
-            controller.selectTab(bonsplitID)
-            previousBonsplitTabID = bonsplitID
+        if let pane = controller.focusedPaneId, let selected = controller.selectedTab(inPane: pane) {
+            tabStore.selectedTabID = reverseMap[selected.id]
+            previousBonsplitTabID = selected.id
         }
     }
 
@@ -185,8 +186,8 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     private func createEditorState(for tab: TabData) -> EditorState {
         let state = EditorStateFactory.create(for: tab)
         wireUpTextChanges(textView: state.textView, tabID: tab.id)
-        if let fileURL = tab.fileURL {
-            startWatching(url: fileURL, tabID: tab.id)
+        state.textView.shouldClaimFocus = { [weak self] in
+            MainActor.assumeIsolated { self?.selectedTabStoreID() == tab.id }
         }
         return state
     }
@@ -198,17 +199,17 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
             guard let tabIndex = self.tabStore.tabs.firstIndex(where: { $0.id == tabID }) else { return }
 
             let oldName = self.tabStore.tabs[tabIndex].name
-            let oldDirty = self.tabStore.tabs[tabIndex].isDirty
+            let oldShowsDirty = self.tabStore.tabs[tabIndex].fileURL != nil && self.tabStore.tabs[tabIndex].isDirty
 
-            self.tabStore.updateContent(id: tabID, content: text)
+            self.tabStore.updateContent(id: tabID, content: text, knownCharacterEdit: true)
 
             if let bonsplitID = self.tabIDMap[tabID] {
                 let tab = self.tabStore.tabs[tabIndex]
+                let newShowsDirty = tab.fileURL != nil && tab.isDirty
                 // Only update Bonsplit tab bar when visible properties changed
-                if tab.name != oldName || tab.isDirty != oldDirty {
-                    self.controller.updateTab(bonsplitID, title: tab.name, isDirty: tab.isDirty)
+                if tab.name != oldName || newShowsDirty != oldShowsDirty {
+                    self.controller.updateTab(bonsplitID, title: tab.name, isDirty: newShowsDirty)
                 }
-                self.highlighterForTab(bonsplitID)?.language = tab.language
                 self.previewManager.scheduleUpdate(
                     for: bonsplitID,
                     content: tab.content,
@@ -222,32 +223,49 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     // MARK: - Lookup helpers
 
     func editorState(for bonsplitTabID: TabID) -> EditorState? {
-        editorStates[bonsplitTabID]
+        if let state = editorStates[bonsplitTabID] { return state }
+        MainActor.assumeIsolated {
+            guard let tab = tabData(for: bonsplitTabID) else { return }
+            editorStates[bonsplitTabID] = createEditorState(for: tab)
+        }
+        return editorStates[bonsplitTabID]
     }
 
-    private func highlighterForTab(_ bonsplitID: TabID) -> SyntaxHighlightCoordinator? {
-        editorStates[bonsplitID]?.highlightCoordinator
+    private func tabData(for bonsplitTabID: TabID) -> TabData? {
+        guard let id = reverseMap[bonsplitTabID] else { return nil }
+        return tabStore.tabs.first { $0.id == id }
+    }
+
+    private func applyLanguage(_ language: String, tabStoreID: UUID) {
+        guard let id = tabIDMap[tabStoreID] else { return }
+        if let state = editorStates[id] {
+            let isLocked = tabStore.tabs.first { $0.id == tabStoreID }?.languageLocked ?? false
+            if state.highlightCoordinator.language != language {
+                state.highlightCoordinator.languageLocked = isLocked
+                state.highlightCoordinator.language = language
+            } else {
+                state.highlightCoordinator.languageLocked = isLocked
+            }
+            EditorStateFactory.applySpellChecking(textView: state.textView, language: language)
+        }
+        if previewManager.exitIfNotMarkdown(for: id, language: language) { previewRevision += 1 }
     }
 
     @MainActor
     func activeTextView() -> EditorTextView? {
         guard let focusedPaneId = controller.focusedPaneId,
               let selectedTab = controller.selectedTab(inPane: focusedPaneId),
-              selectedTab.id != clipboardTabID,
-              let state = editorStates[selectedTab.id] else { return nil }
+              let state = editorState(for: selectedTab.id) else { return nil }
         return state.textView
     }
 
     // MARK: - Markdown preview
 
-    static let markdownStateChanged = Notification.Name("EditorCoordinatorMarkdownStateChanged")
-
     @MainActor
     var isCurrentTabMarkdown: Bool {
         guard let focusedPaneId = controller.focusedPaneId,
-              let selectedTab = controller.selectedTab(inPane: focusedPaneId),
-              selectedTab.id != clipboardTabID else { return false }
-        return highlighterForTab(selectedTab.id)?.language == "markdown"
+              let selectedTab = controller.selectedTab(inPane: focusedPaneId) else { return false }
+        return tabData(for: selectedTab.id)?.language == "markdown"
     }
 
     func isPreviewActive(for bonsplitTabID: TabID) -> Bool {
@@ -269,41 +287,16 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     func togglePreview() {
         guard let focusedPaneId = controller.focusedPaneId,
               let selectedTab = controller.selectedTab(inPane: focusedPaneId),
-              selectedTab.id != clipboardTabID else {
-            NSLog("[Preview] togglePreview: no focused pane or clipboard tab")
-            return
-        }
-
-        guard let tabStoreID = reverseMap[selectedTab.id],
-              let tab = tabStore.tabs.first(where: { $0.id == tabStoreID }) else {
-            NSLog("[Preview] togglePreview: tab not found in store")
-            return
-        }
-
-        let lang = highlighterForTab(selectedTab.id)?.language
-        NSLog("[Preview] togglePreview: tab=%@, language=%@", tab.name, lang ?? "nil")
+              let tab = tabData(for: selectedTab.id) else { return }
 
         previewManager.toggle(
             for: selectedTab.id,
-            language: lang,
+            language: tab.language,
             content: tab.content,
             fileURL: tab.fileURL,
             theme: cssTheme
-        )
+        ) { [weak self] in self?.previewRevision += 1 }
         previewRevision += 1
-
-        postMarkdownState(for: selectedTab.id)
-    }
-
-    func postMarkdownState(for bonsplitTabID: TabID) {
-        let isMarkdown = bonsplitTabID != clipboardTabID
-            && highlighterForTab(bonsplitTabID)?.language == "markdown"
-        let isPreviewing = previewManager.isActive(for: bonsplitTabID)
-        NotificationCenter.default.post(
-            name: Self.markdownStateChanged,
-            object: nil,
-            userInfo: ["isMarkdown": isMarkdown, "isPreviewing": isPreviewing]
-        )
     }
 
     // MARK: - Editor focus → pane focus
@@ -320,12 +313,13 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
                 if controller.focusedPaneId != paneID {
                     controller.focusPane(paneID)
                 }
+                updateSelection(to: bonsplitTabID)
                 return
             }
         }
     }
 
-    // MARK: - Public actions (menu/toolbar)
+    // MARK: - Public actions
 
     @MainActor
     func newTab() {
@@ -335,7 +329,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         if let bonsplitTabID = controller.createTab(
             title: newTab.name,
             icon: nil,
-            isDirty: newTab.isDirty
+            isDirty: false
         ) {
             tabIDMap[newTab.id] = bonsplitTabID
             reverseMap[bonsplitTabID] = newTab.id
@@ -372,41 +366,48 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
 
         _ = url.startAccessingSecurityScopedResource()
         tabStore.openFile(url: url)
-        guard let newTab = tabStore.tabs.last else { return }
+        guard let newTab = tabStore.tabs.last, newTab.fileURL == url else {
+            url.stopAccessingSecurityScopedResource()
+            return
+        }
         if let bonsplitTabID = controller.createTab(
             title: newTab.name,
             icon: nil,
-            isDirty: newTab.isDirty
+            isDirty: newTab.fileURL != nil && newTab.isDirty
         ) {
             tabIDMap[newTab.id] = bonsplitTabID
             reverseMap[bonsplitTabID] = newTab.id
+            startWatching(url: url, tabID: newTab.id)
             editorStates[bonsplitTabID] = createEditorState(for: newTab)
             controller.selectTab(bonsplitTabID)
-            postMarkdownState(for: bonsplitTabID)
         }
         NSDocumentController.shared.noteNewRecentDocumentURL(url)
     }
 
     @MainActor
     func saveFile() {
-        guard let selectedTabStoreID = selectedTabStoreID() else { return }
-        tabStore.saveFile(id: selectedTabStoreID)
-        if let bonsplitID = tabIDMap[selectedTabStoreID],
-           let tab = tabStore.tabs.first(where: { $0.id == selectedTabStoreID }) {
-            controller.updateTab(bonsplitID, title: tab.name, isDirty: tab.isDirty)
-        }
+        saveSelectedFile(saveAs: false)
     }
 
     @MainActor
     func saveFileAs() {
-        guard let selectedTabStoreID = selectedTabStoreID() else { return }
-        let hadFile = tabStore.tabs.first(where: { $0.id == selectedTabStoreID })?.fileURL != nil
-        tabStore.saveFileAs(id: selectedTabStoreID)
-        if let bonsplitID = tabIDMap[selectedTabStoreID],
-           let tab = tabStore.tabs.first(where: { $0.id == selectedTabStoreID }) {
-            controller.updateTab(bonsplitID, title: tab.name, isDirty: tab.isDirty)
-            if !hadFile, let fileURL = tab.fileURL {
-                startWatching(url: fileURL, tabID: selectedTabStoreID)
+        saveSelectedFile(saveAs: true)
+    }
+
+    @MainActor
+    private func saveSelectedFile(saveAs: Bool) {
+        guard let id = selectedTabStoreID(),
+              let bonsplitID = tabIDMap[id] else { return }
+        let oldURL = tabData(for: bonsplitID)?.fileURL
+        if saveAs { tabStore.saveFileAs(id: id) } else { tabStore.saveFile(id: id) }
+        guard let tab = tabData(for: bonsplitID) else { return }
+        controller.updateTab(bonsplitID, title: tab.name, isDirty: tab.fileURL != nil && tab.isDirty)
+        if oldURL != tab.fileURL {
+            if let oldURL { fileWatcher.stop(url: oldURL) }
+            if let fileURL = tab.fileURL { startWatching(url: fileURL, tabID: id) }
+            applyLanguage(tab.language, tabStoreID: id)
+            previewManager.scheduleUpdate(for: bonsplitID, content: tab.content, fileURL: tab.fileURL, theme: cssTheme) {
+                [weak self] in self?.previewRevision += 1
             }
         }
     }
@@ -415,19 +416,29 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     func closeCurrentTab() {
         guard let focusedPaneId = controller.focusedPaneId,
               let selectedTab = controller.selectedTab(inPane: focusedPaneId) else { return }
+        closeTab(selectedTab.id)
+    }
 
-        // Don't close clipboard tab
-        if selectedTab.id == clipboardTabID { return }
+    @MainActor
+    func closeTab(_ bonsplitTabID: TabID) {
+        guard let tab = tabData(for: bonsplitTabID), confirmCloseTab(tab) else { return }
 
-        guard let tabStoreID = reverseMap[selectedTab.id],
-              let tab = tabStore.tabs.first(where: { $0.id == tabStoreID }) else { return }
-
-        if !confirmCloseTab(tab) { return }
-
-        saveCursorForSelectedTab()
+        if let pane = controller.focusedPaneId, controller.selectedTab(inPane: pane)?.id == bonsplitTabID {
+            saveCursorForSelectedTab()
+        }
         isClosingConfirmedTab = true
-        _ = controller.closeTab(selectedTab.id)
-        isClosingConfirmedTab = false
+        defer { isClosingConfirmedTab = false }
+        _ = controller.closeTab(bonsplitTabID)
+    }
+
+    @MainActor
+    func moveTabLeft() {
+        _ = controller.moveSelectedTabLeft()
+    }
+
+    @MainActor
+    func moveTabRight() {
+        _ = controller.moveSelectedTabRight()
     }
 
     @MainActor
@@ -463,15 +474,9 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     @MainActor
     func selectTab(atIndex index: Int) {
         guard let focusedPaneId = controller.focusedPaneId else { return }
-        let tabs = controller.tabs(inPane: focusedPaneId).filter { $0.id != clipboardTabID }
+        let tabs = controller.tabs(inPane: focusedPaneId)
         guard index >= 0, index < tabs.count else { return }
         controller.selectTab(tabs[index].id)
-    }
-
-    @MainActor
-    func selectClipboardTab() {
-        guard let clipID = clipboardTabID else { return }
-        controller.selectTab(clipID)
     }
 
     /// Switches to the tab and selects + scrolls to the given content range (global search).
@@ -479,16 +484,20 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     func revealMatch(tabStoreID: UUID, range: NSRange) {
         guard let bonsplitID = tabIDMap[tabStoreID] else { return }
         controller.selectTab(bonsplitID)
-        guard let state = editorStates[bonsplitID] else { return }
-
+        guard let state = editorState(for: bonsplitID) else { return }
         let textView = state.textView
-        let length = (textView.string as NSString).length
+        let length = textView.textStorage?.length ?? 0
         let location = min(range.location, length)
         let clamped = NSRange(location: location, length: min(range.length, length - location))
 
         textView.setSelectedRange(clamped)
-        textView.scrollRangeToVisible(clamped)
-        textView.window?.makeFirstResponder(textView)
+        if textView.window != nil, !textView.isHiddenOrHasHiddenAncestor {
+            textView.initialScrollRange = nil
+            textView.scrollRangeToVisible(clamped)
+            textView.window?.makeFirstResponder(textView)
+        } else {
+            textView.initialScrollRange = clamped
+        }
     }
 
     // MARK: - BonsplitDelegate
@@ -498,9 +507,6 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         shouldCloseTab tab: Bonsplit.Tab,
         inPane pane: PaneID
     ) -> Bool {
-        // Never close clipboard tab (unless programmatically removing it)
-        if tab.id == clipboardTabID { return isRemovingClipboardTab }
-
         if isClosingConfirmedTab { return true }
 
         guard let tabStoreID = reverseMap[tab.id],
@@ -516,32 +522,37 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         inPane pane: PaneID
     ) {
         MainActor.assumeIsolated {
-            // Save cursor for previously selected tab and resign its first responder
-            if let prevID = previousBonsplitTabID,
-               let prevState = editorStates[prevID] {
-                if let tabStoreID = reverseMap[prevID] {
-                    tabStore.updateCursorPosition(id: tabStoreID, position: prevState.textView.selectedRange().location)
-                }
-                prevState.textView.window?.makeFirstResponder(nil)
-            }
-
-            previousBonsplitTabID = tab.id
-
-            // Update TabStore selection
-            if let tabStoreID = reverseMap[tab.id] {
-                tabStore.selectedTabID = tabStoreID
-            }
-
-            if tab.id == clipboardTabID {
-                NotificationCenter.default.post(name: ClipboardStore.clipboardTabSelectedNotification, object: nil)
-            }
-
-            // Markdown toolbar state is handled by BonsplitRootView.onChange(of: isSelected)
-            // since this delegate only fires for programmatic selectTab() calls, not user clicks.
-
-            // First responder is handled by EditorContentView.updateNSView
-            // when isSelected changes, ensuring correct SwiftUI timing
+            guard !isRestoringLayout else { return }
+            updateSelection(to: tab.id)
         }
+    }
+
+    func splitTabBar(_ controller: BonsplitController, didFocusPane pane: PaneID) {
+        MainActor.assumeIsolated {
+            guard !isRestoringLayout, let tab = controller.selectedTab(inPane: pane) else { return }
+            updateSelection(to: tab.id)
+        }
+    }
+
+    @MainActor
+    private func updateSelection(to id: TabID) {
+        guard let tabStoreID = reverseMap[id], previousBonsplitTabID != id else { return }
+        if let previous = previousBonsplitTabID, let previousID = reverseMap[previous],
+           let state = editorStates[previous] {
+            tabStore.updateCursorPosition(id: previousID, position: state.textView.selectedRange().location)
+            if state.textView.window?.firstResponder === state.textView {
+                state.textView.window?.makeFirstResponder(nil)
+            }
+        }
+        previousBonsplitTabID = id
+        tabStore.selectedTabID = tabStoreID
+        if let nextState = editorStates[id],
+           let window = nextState.textView.window,
+           !nextState.textView.isHiddenOrHasHiddenAncestor {
+            window.makeFirstResponder(nextState.textView)
+        }
+        tabStore.currentLayout = LayoutSerializer.captureLayout(controller: controller, tabIDMap: tabIDMap)
+        tabStore.scheduleSave()
     }
 
     func splitTabBar(
@@ -549,15 +560,40 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         didCloseTab tabId: TabID,
         fromPane pane: PaneID
     ) {
-        guard let tabStoreID = reverseMap[tabId] else { return }
-        if let fileURL = tabStore.tabs.first(where: { $0.id == tabStoreID })?.fileURL {
-            fileWatcher.stop(url: fileURL)
+        MainActor.assumeIsolated {
+            guard let tabStoreID = reverseMap[tabId] else { return }
+            if let fileURL = tabStore.tabs.first(where: { $0.id == tabStoreID })?.fileURL {
+                fileWatcher.stop(url: fileURL)
+            }
+            editorStates.removeValue(forKey: tabId)
+            previewManager.removeTab(tabId)
+            if previousBonsplitTabID == tabId {
+                previousBonsplitTabID = nil
+            }
+            tabIDMap.removeValue(forKey: tabStoreID)
+            reverseMap.removeValue(forKey: tabId)
+            tabStore.closeTab(id: tabStoreID)
+
+            if controller.allTabIds.isEmpty, let fallbackTab = tabStore.selectedTab ?? tabStore.tabs.first {
+                let targetPane = controller.focusedPaneId ?? controller.allPaneIds.first
+                if let bonsplitTabID = controller.createTab(
+                    title: fallbackTab.name,
+                    icon: nil,
+                    isDirty: fallbackTab.fileURL != nil && fallbackTab.isDirty,
+                    inPane: targetPane
+                ) {
+                    tabIDMap[fallbackTab.id] = bonsplitTabID
+                    reverseMap[bonsplitTabID] = fallbackTab.id
+                    editorStates[bonsplitTabID] = createEditorState(for: fallbackTab)
+                    controller.selectTab(bonsplitTabID)
+                }
+            }
+
+            if let focusedPane = controller.focusedPaneId,
+               let selected = controller.selectedTab(inPane: focusedPane) {
+                updateSelection(to: selected.id)
+            }
         }
-        editorStates.removeValue(forKey: tabId)
-        previewManager.removeTab(tabId)
-        tabIDMap.removeValue(forKey: tabStoreID)
-        reverseMap.removeValue(forKey: tabId)
-        tabStore.closeTab(id: tabStoreID)
     }
 
     func splitTabBar(
@@ -575,7 +611,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
             if let bonsplitTabID = controller.createTab(
                 title: newTab.name,
                 icon: nil,
-                isDirty: newTab.isDirty,
+                isDirty: false,
                 inPane: newPane
             ) {
                 tabIDMap[newTab.id] = bonsplitTabID
@@ -598,8 +634,10 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         fromPane source: PaneID,
         toPane destination: PaneID
     ) {
-        // Bonsplit handles the visual reorder; just persist if needed
-        tabStore.scheduleSave()
+        MainActor.assumeIsolated {
+            tabStore.currentLayout = LayoutSerializer.captureLayout(controller: controller, tabIDMap: tabIDMap)
+            tabStore.scheduleSave()
+        }
     }
 
     func splitTabBar(
@@ -638,40 +676,26 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         })
 
         let isPlainText = tabData.language == "plain" && tabData.languageLocked
-        items.append(TabContextMenuItem(title: String(localized: "context_menu.plain_text", defaultValue: "Force plain text"), isChecked: isPlainText) { [weak self] in
+        items.append(TabContextMenuItem(title: String(localized: "context_menu.plain_text", defaultValue: "Force plain text"), icon: "doc.plaintext", isChecked: isPlainText) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if isPlainText {
                     self.tabStore.unlockLanguage(id: tabStoreID)
+                    let currentLang = self.tabStore.tabs.first { $0.id == tabStoreID }?.language ?? "plain"
+                    self.applyLanguage(currentLang, tabStoreID: tabStoreID)
                 } else {
                     self.tabStore.updateLanguage(id: tabStoreID, language: "plain")
-                    guard let bonsplitID = self.tabIDMap[tabStoreID] else { return }
-                    self.highlighterForTab(bonsplitID)?.language = "plain"
-                    if let state = self.editorStates[bonsplitID] {
-                        EditorStateFactory.applySpellChecking(textView: state.textView, language: "plain")
-                    }
-                    self.previewManager.exitIfNotMarkdown(for: bonsplitID, language: "plain")
-                    self.postMarkdownState(for: bonsplitID)
+                    self.applyLanguage("plain", tabStoreID: tabStoreID)
                 }
             }
         })
 
-        if tab.isPinned {
-            items.append(TabContextMenuItem(title: String(localized: "context_menu.unpin_tab", defaultValue: "Unpin tab"), icon: "pin.slash") { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.controller.updateTab(tab.id, isPinned: false)
-                    self?.updatePinnedState(bonsplitTabID: tab.id, isPinned: false)
-                }
-            })
-        } else {
-            items.append(TabContextMenuItem(title: String(localized: "context_menu.pin_tab", defaultValue: "Pin tab"), icon: "pin") { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.controller.updateTab(tab.id, isPinned: true)
-                    self?.updatePinnedState(bonsplitTabID: tab.id, isPinned: true)
-                }
-            })
-        }
-
+        items.append(.separator)
+        items.append(TabContextMenuItem(
+            title: String(localized: "tab.context.close", defaultValue: "Close tab"), icon: "xmark"
+        ) { [weak self] in
+            MainActor.assumeIsolated { self?.closeTab(tab.id) }
+        })
         appendStats(for: tabData, to: &items)
 
         return items
@@ -681,7 +705,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     /// word/sentence/paragraph counts and reading time; code tabs show only line and character
     /// counts, since prose metrics are meaningless for source.
     private func appendStats(for tab: TabData, to items: inout [TabContextMenuItem]) {
-        let stats = TabStats.compute(content: tab.content)
+        let stats = tabStore.stats(for: tab)
         let isProse = tab.language == "plain" || tab.language == "markdown"
 
         items.append(.separator)
@@ -736,32 +760,10 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         }
     }
 
-    // MARK: - Tab list for menu
-
-    @MainActor
-    func tabListForMenu() -> [(tabID: TabID, title: String, isSelected: Bool)] {
-        guard let focusedPaneId = controller.focusedPaneId else { return [] }
-        let selectedTab = controller.selectedTab(inPane: focusedPaneId)
-
-        return controller.allTabIds.compactMap { tabID in
-            guard let tab = controller.tab(tabID) else { return nil }
-            let title = tabID == clipboardTabID ? "Clipboard" : tab.title
-            return (tabID: tabID, title: title, isSelected: tabID == selectedTab?.id)
-        }
-    }
-
     @MainActor
     func saveActiveTabCursor() {
         saveCursorForSelectedTab()
-        tabStore.currentLayout = LayoutSerializer.captureLayout(controller: controller, tabIDMap: tabIDMap, clipboardTabID: clipboardTabID)
-    }
-
-    @MainActor
-    private func updatePinnedState(bonsplitTabID: TabID, isPinned: Bool) {
-        guard let tabStoreID = reverseMap[bonsplitTabID],
-              let index = tabStore.tabs.firstIndex(where: { $0.id == tabStoreID }) else { return }
-        tabStore.tabs[index].isPinned = isPinned
-        tabStore.scheduleSave()
+        tabStore.currentLayout = LayoutSerializer.captureLayout(controller: controller, tabIDMap: tabIDMap)
     }
 
     // MARK: - Private helpers
@@ -784,12 +786,97 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     }
 
     func confirmCloseTab(_ tab: TabData) -> Bool {
-        // Autosave on close: persist file-backed changes to disk (no Save/Don't-save
-        // prompt), then always allow the close. Scratch tabs carry no file to write.
-        if tab.fileURL != nil, tab.isDirty {
-            tabStore.saveFile(id: tab.id)
+        guard tab.fileURL != nil, tab.isDirty else { return true }
+        guard !tabStore.pendingDiskReconciliation.contains(tab.id) else { return false }
+        let saved = tabStore.saveFile(id: tab.id)
+        if !saved, let current = tabStore.tabs.first(where: { $0.id == tab.id }), current.isDirty {
+            if NSApp != nil, NSApp.windows.contains(where: \.isVisible) {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = String(
+                    localized: "alert.save_failed.title",
+                    defaultValue: "Could not save \"\(current.name)\"."
+                )
+                alert.informativeText = String(
+                    localized: "alert.save_failed.message",
+                    defaultValue: "The tab was kept open so your changes are not lost."
+                )
+                alert.runModal()
+            }
+            return false
         }
         return true
+    }
+
+    @MainActor
+    func syncTabDirtyStates() {
+        for tab in tabStore.tabs {
+            guard let bonsplitID = tabIDMap[tab.id] else { continue }
+            controller.updateTab(bonsplitID, title: tab.name, isDirty: tab.fileURL != nil && tab.isDirty)
+        }
+    }
+
+    @MainActor
+    private func reconcileRestoredFiles() {
+        var pending = tabStore.pendingDiskReconciliation
+        if !pending.isEmpty {
+            // Reconciliation also publishes dirty-state changes that do not reload editor text.
+            restoredDirtyStateObservation = tabStore.$tabs.dropFirst().sink { [weak self] tabs in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    for tab in tabs where pending.contains(tab.id) {
+                        guard let id = self.tabIDMap[tab.id] else { continue }
+                        self.controller.updateTab(id, isDirty: tab.fileURL != nil && tab.isDirty)
+                    }
+                    pending.formIntersection(self.tabStore.pendingDiskReconciliation)
+                    if pending.isEmpty { self.restoredDirtyStateObservation = nil }
+                }
+            }
+        }
+        tabStore.reconcileRestoredFiles(
+            onCleanReload: { [weak self] tabID, diskContent in
+                self?.applyDiskContentToUI(tabID: tabID, newContent: diskContent)
+            },
+            onDirtyConflict: { [weak self] conflict in
+                guard let self, NSApp != nil, NSApp.windows.contains(where: \.isVisible) else { return }
+                let alert = NSAlert()
+                alert.messageText = String(
+                    localized: "alert.file_changed.title",
+                    defaultValue: "\"\(conflict.tabName)\" has been modified externally."
+                )
+                alert.informativeText = String(
+                    localized: "alert.file_changed.message",
+                    defaultValue: "Do you want to reload it from disk or keep your changes?"
+                )
+                alert.addButton(withTitle: String(localized: "alert.file_changed.reload", defaultValue: "Reload"))
+                alert.addButton(withTitle: String(localized: "alert.file_changed.keep", defaultValue: "Keep my changes"))
+                alert.alertStyle = .informational
+                if alert.runModal() == .alertFirstButtonReturn {
+                    self.tabStore.replaceFromDisk(id: conflict.tabID, content: conflict.diskContent)
+                    self.applyDiskContentToUI(tabID: conflict.tabID, newContent: conflict.diskContent)
+                } else {
+                    self.tabStore.allowAutosaveAfterConflictKeepLocal(id: conflict.tabID)
+                }
+            }
+        )
+        syncTabDirtyStates()
+    }
+
+    @MainActor
+    private func applyDiskContentToUI(tabID: UUID, newContent: String) {
+        guard let bonsplitID = tabIDMap[tabID], let current = tabData(for: bonsplitID) else { return }
+        if let state = editorStates[bonsplitID] {
+            let cursor = state.textView.selectedRange().location
+            state.textView.string = newContent
+            let length = state.textView.textStorage?.length ?? 0
+            state.textView.setSelectedRange(NSRange(location: min(cursor, length), length: 0))
+            state.highlightCoordinator.scheduleHighlightIfNeeded()
+            state.textView.invalidateLineHighlight()
+        }
+        controller.updateTab(bonsplitID, title: current.name, isDirty: false)
+        previewManager.scheduleUpdate(for: bonsplitID, content: newContent, fileURL: current.fileURL, theme: cssTheme) {
+            [weak self] in self?.previewRevision += 1
+        }
     }
 
     // MARK: - File watching
@@ -803,84 +890,37 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
 
     @MainActor
     private func handleFileChanged(tabID: UUID) {
-        guard let index = tabStore.tabs.firstIndex(where: { $0.id == tabID }),
-              let fileURL = tabStore.tabs[index].fileURL,
-              let bonsplitID = tabIDMap[tabID],
-              let state = editorStates[bonsplitID] else { return }
+        guard let bonsplitID = tabIDMap[tabID], let previous = tabData(for: bonsplitID),
+              let fileURL = previous.fileURL else { return }
 
-        guard let newContent = try? String(contentsOf: fileURL, encoding: .utf8) else { return }
+        // Atomic saves replace the watched inode even if the content is identical.
+        startWatching(url: fileURL, tabID: tabID)
+        guard let newContent = try? String(contentsOf: fileURL, encoding: .utf8),
+              previous.content != newContent else { return }
 
-        // Skip if content matches (e.g. user just saved from itsypad)
-        if tabStore.tabs[index].content == newContent { return }
-
-        if tabStore.tabs[index].isDirty {
+        if previous.isDirty {
             let alert = NSAlert()
-            alert.messageText = String(localized: "alert.file_changed.title", defaultValue: "\"\(tabStore.tabs[index].name)\" has been modified externally.")
+            alert.messageText = String(localized: "alert.file_changed.title", defaultValue: "\"\(previous.name)\" has been modified externally.")
             alert.informativeText = String(localized: "alert.file_changed.message", defaultValue: "Do you want to reload it from disk or keep your changes?")
             alert.addButton(withTitle: String(localized: "alert.file_changed.reload", defaultValue: "Reload"))
             alert.addButton(withTitle: String(localized: "alert.file_changed.keep", defaultValue: "Keep my changes"))
             alert.alertStyle = .informational
-
-            let response = alert.runModal()
-            guard response == .alertFirstButtonReturn else { return }
+            guard alert.runModal() == .alertFirstButtonReturn,
+                  tabData(for: bonsplitID)?.fileURL == fileURL else { return }
         }
 
-        let cursorPos = state.textView.selectedRange().location
-        _ = tabStore.reloadFromDisk(id: tabID)
-        let tab = tabStore.tabs[index]
-
-        state.textView.string = tab.content
-        let clampedPos = min(cursorPos, (tab.content as NSString).length)
-        state.textView.setSelectedRange(NSRange(location: clampedPos, length: 0))
-        state.highlightCoordinator.scheduleHighlightIfNeeded()
-        controller.updateTab(bonsplitID, title: tab.name, isDirty: tab.isDirty)
-
-        // Re-watch since delete/rename events invalidate the source
-        startWatching(url: fileURL, tabID: tabID)
-    }
-
-    // MARK: - iCloud sync
-
-    @MainActor
-    private func handleCloudMerge(_ result: TabStore.CloudMergeResult) {
-        // Create Bonsplit tabs for new cloud tabs
-        for tabID in result.newTabIDs {
-            guard let tab = tabStore.tabs.first(where: { $0.id == tabID }),
-                  tabIDMap[tabID] == nil else { continue }
-            if let bonsplitTabID = controller.createTab(
-                title: tab.name,
-                icon: nil,
-                isDirty: tab.isDirty
-            ) {
-                tabIDMap[tab.id] = bonsplitTabID
-                reverseMap[bonsplitTabID] = tab.id
-                editorStates[bonsplitTabID] = createEditorState(for: tab)
-            }
-        }
-
-        // Update editor content for existing tabs
-        for tabID in result.updatedTabIDs {
-            guard let tab = tabStore.tabs.first(where: { $0.id == tabID }),
-                  let bonsplitID = tabIDMap[tabID],
-                  let state = editorStates[bonsplitID] else { continue }
-
-            let cursorPos = state.textView.selectedRange().location
-            state.textView.string = tab.content
-            let clampedPos = min(cursorPos, (tab.content as NSString).length)
-            state.textView.setSelectedRange(NSRange(location: clampedPos, length: 0))
-            state.highlightCoordinator.language = tab.language
+        tabStore.replaceFromDisk(id: tabID, content: newContent)
+        if let state = editorStates[bonsplitID] {
+            let cursor = state.textView.selectedRange().location
+            state.textView.string = newContent
+            let length = state.textView.textStorage?.length ?? 0
+            state.textView.setSelectedRange(NSRange(location: min(cursor, length), length: 0))
             state.highlightCoordinator.scheduleHighlightIfNeeded()
-            state.gutterView.needsDisplay = true
-            controller.updateTab(bonsplitID, title: tab.name, isDirty: tab.isDirty)
+            state.textView.invalidateLineHighlight()
         }
-
-        // Close tabs removed from cloud
-        for tabID in result.removedTabIDs {
-            guard let bonsplitID = tabIDMap[tabID] else { continue }
-            editorStates.removeValue(forKey: bonsplitID)
-            tabIDMap.removeValue(forKey: tabID)
-            reverseMap.removeValue(forKey: bonsplitID)
-            _ = controller.closeTab(bonsplitID)
+        controller.updateTab(bonsplitID, title: previous.name, isDirty: false)
+        previewManager.scheduleUpdate(for: bonsplitID, content: newContent, fileURL: fileURL, theme: cssTheme) {
+            [weak self] in self?.previewRevision += 1
         }
     }
 
@@ -889,85 +929,59 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     @MainActor
     private func applySettings() {
         let settings = SettingsStore.shared
-        let font = settings.editorFont
-        let showGutter = settings.showLineNumbers
+        let updated = EditorSettings(settings)
+        let previous = editorSettings
+        guard updated != previous else { return }
+        editorSettings = updated
 
-        applyClipboardEnabled(settings.clipboardEnabled)
-
-        for (_, state) in editorStates {
-            state.textView.font = font
-            state.textView.wrapsLines = settings.wordWrap
-            applyGutterVisibility(state: state, showGutter: showGutter)
-            state.textView.textContainerInset = NSSize(width: showGutter ? 4 : 12, height: 12)
-            state.highlightCoordinator.font = font
-            state.highlightCoordinator.updateTheme()
-            EditorStateFactory.applySpellChecking(textView: state.textView, language: state.highlightCoordinator.language, settings: settings)
-
-            EditorStateFactory.applyTheme(textView: state.textView, gutter: state.gutterView, coordinator: state.highlightCoordinator)
-            state.highlightCoordinator.applyWrapIndent(to: state.textView, font: font)
-            state.gutterView.needsDisplay = true
-        }
-
-        refreshCSSTheme()
-        applyBonsplitTheme()
-
-        // Re-render any active markdown previews with the new theme
-        let previewTabs: [(id: TabID, content: String, fileURL: URL?)] = controller.allTabIds.compactMap { bonsplitID in
-            guard let tabStoreID = reverseMap[bonsplitID],
-                  let tab = tabStore.tabs.first(where: { $0.id == tabStoreID }) else { return nil }
-            return (id: bonsplitID, content: tab.content, fileURL: tab.fileURL)
-        }
-        previewManager.renderAll(tabs: previewTabs, theme: cssTheme) { [weak self] in self?.previewRevision += 1 }
-    }
-
-    @MainActor
-    private func applyClipboardEnabled(_ enabled: Bool) {
-        if enabled {
-            ClipboardStore.shared.startMonitoring()
-            if clipboardTabID == nil {
-                if let clipTabID = controller.createTab(title: "Clipboard", icon: "clipboardIcon", isClosable: false, isPinned: true) {
-                    clipboardTabID = clipTabID
+        let themeChanged = updated.appearance != previous.appearance || updated.syntaxTheme != previous.syntaxTheme
+        let fontChanged = updated.font != previous.font
+        let reformat = updated.formattingDiffers(from: previous)
+        for state in editorStates.values {
+            if fontChanged {
+                state.highlightCoordinator.font = updated.font
+                if !state.textView.hasMarkedText() {
+                    state.textView.font = updated.font
                 }
             }
-        } else {
-            ClipboardStore.shared.stopMonitoring()
-            if let clipTabID = clipboardTabID {
-                isRemovingClipboardTab = true
-                _ = controller.closeTab(clipTabID)
-                isRemovingClipboardTab = false
-                clipboardTabID = nil
+            if updated.wraps != previous.wraps { state.textView.wrapsLines = updated.wraps }
+            if updated.showGutter != previous.showGutter {
+                state.gutterView.updateVisibility(updated.showGutter, lineCount: state.gutterView.lineCount)
+                state.textView.textContainerInset = NSSize(width: updated.showGutter ? 4 : 12, height: 12)
             }
+            if themeChanged {
+                state.highlightCoordinator.updateTheme()
+            } else if reformat {
+                state.highlightCoordinator.rehighlight()
+            }
+            if themeChanged || fontChanged {
+                EditorStateFactory.applyTheme(textView: state.textView, gutter: state.gutterView,
+                                              coordinator: state.highlightCoordinator)
+            }
+            if updated.spellChecking != previous.spellChecking {
+                EditorStateFactory.applySpellChecking(textView: state.textView, language: state.highlightCoordinator.language, settings: settings)
+            }
+            state.textView.invalidateLineHighlight()
+        }
+
+        if themeChanged {
+            cssTheme = SyntaxHighlightCoordinator.resolvedTheme()
+            applyBonsplitTheme()
+        }
+        if themeChanged || fontChanged {
+            let tabs = controller.allTabIds.compactMap { id -> (id: TabID, content: String, fileURL: URL?)? in
+                guard previewManager.isActive(for: id), let tab = tabData(for: id) else { return nil }
+                return (id, tab.content, tab.fileURL)
+            }
+            previewManager.renderAll(tabs: tabs, theme: cssTheme) { [weak self] in self?.previewRevision += 1 }
         }
     }
 
-    private(set) var cssTheme: EditorTheme = EditorTheme.current(for: SettingsStore.shared.appearanceOverride)
-
-    private func refreshCSSTheme() {
-        if let first = editorStates.values.first {
-            cssTheme = first.highlightCoordinator.theme
-        } else {
-            cssTheme = EditorTheme.current(for: SettingsStore.shared.appearanceOverride)
-        }
-    }
+    private(set) var cssTheme = SyntaxHighlightCoordinator.resolvedTheme()
 
     private func applyBonsplitTheme() {
-        let bg = cssTheme.background
-        let isDark = cssTheme.isDark
-        let blendTarget: NSColor = isDark ? .white : .black
-
-        // Active tab = editor background
-        BonsplitTheme.shared.activeTabBackground = bg
-
-        // Tab bar background = slightly lighter/darker than editor
-        BonsplitTheme.shared.barBackground = bg.blended(withFraction: 0.06, of: blendTarget) ?? bg
-
-        // Separator blends into the bar
-        BonsplitTheme.shared.separator = bg.blended(withFraction: 0.12, of: blendTarget) ?? bg
+        let separator: NSColor = cssTheme.isDark ? .white : .black
+        BonsplitTheme.shared.barBackground = .clear
+        BonsplitTheme.shared.separator = separator.withAlphaComponent(0.12)
     }
-
-    private func applyGutterVisibility(state: EditorState, showGutter: Bool) {
-        let lineCount = state.textView.string.components(separatedBy: "\n").count
-        state.gutterView.updateVisibility(showGutter, lineCount: lineCount)
-    }
-
 }

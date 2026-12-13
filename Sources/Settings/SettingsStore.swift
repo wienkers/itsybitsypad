@@ -13,6 +13,7 @@ class SettingsStore: ObservableObject {
 
     @Published var launchAtLogin: Bool = false {
         didSet {
+            guard !isLoading, launchAtLogin != oldValue else { return }
             if launchAtLogin {
                 try? SMAppService.mainApp.register()
             } else {
@@ -51,6 +52,11 @@ class SettingsStore: ObservableObject {
 
     @Published var editorFontSize: Double = 14 {
         didSet {
+            let clamped = min(36, max(8, editorFontSize))
+            if clamped != editorFontSize {
+                editorFontSize = clamped
+                return
+            }
             guard !isLoading else { return }
             defaults.set(editorFontSize, forKey: "editorFontSize")
             NotificationCenter.default.post(name: .settingsChanged, object: nil)
@@ -65,7 +71,7 @@ class SettingsStore: ObservableObject {
         }
     }
 
-    @Published var syntaxTheme: String = "itsypad" {
+    @Published var syntaxTheme: String = SyntaxThemeRegistry.defaultTheme.id {
         didSet {
             guard !isLoading else { return }
             defaults.set(syntaxTheme, forKey: "syntaxTheme")
@@ -122,6 +128,11 @@ class SettingsStore: ObservableObject {
 
     @Published var tabWidth: Int = 4 {
         didSet {
+            let clamped = min(8, max(1, tabWidth))
+            if clamped != tabWidth {
+                tabWidth = clamped
+                return
+            }
             guard !isLoading else { return }
             defaults.set(tabWidth, forKey: "tabWidth")
             NotificationCenter.default.post(name: .settingsChanged, object: nil)
@@ -178,6 +189,11 @@ class SettingsStore: ObservableObject {
 
     @Published var lineSpacing: Double = 1.0 {
         didSet {
+            let clamped = min(2.0, max(1.0, lineSpacing))
+            if clamped != lineSpacing {
+                lineSpacing = clamped
+                return
+            }
             guard !isLoading else { return }
             defaults.set(lineSpacing, forKey: "lineSpacing")
             NotificationCenter.default.post(name: .settingsChanged, object: nil)
@@ -186,89 +202,13 @@ class SettingsStore: ObservableObject {
 
     @Published var letterSpacing: Double = 0.0 {
         didSet {
+            let clamped = min(5.0, max(0.0, letterSpacing))
+            if clamped != letterSpacing {
+                letterSpacing = clamped
+                return
+            }
             guard !isLoading else { return }
             defaults.set(letterSpacing, forKey: "letterSpacing")
-            NotificationCenter.default.post(name: .settingsChanged, object: nil)
-        }
-    }
-
-    @Published var icloudSync: Bool = false
-
-    func setICloudSync(_ enabled: Bool) {
-        icloudSync = enabled
-        defaults.set(enabled, forKey: "icloudSync")
-        defaults.synchronize()
-        if enabled {
-            CloudSyncEngine.shared.start()
-        } else {
-            CloudSyncEngine.shared.stop()
-        }
-        NotificationCenter.default.post(name: .settingsChanged, object: nil)
-    }
-
-    @Published var clipboardEnabled: Bool = true {
-        didSet {
-            guard !isLoading else { return }
-            defaults.set(clipboardEnabled, forKey: "clipboardEnabled")
-            NotificationCenter.default.post(name: .settingsChanged, object: nil)
-        }
-    }
-
-    @Published var clipboardShortcut: String = "" {
-        didSet {
-            guard !isLoading else { return }
-            defaults.set(clipboardShortcut, forKey: "clipboardShortcut")
-            NotificationCenter.default.post(name: .settingsChanged, object: nil)
-        }
-    }
-
-    @Published var clipboardShortcutKeys: ShortcutKeys? = nil {
-        didSet {
-            guard !isLoading else { return }
-            if let keys = clipboardShortcutKeys, let data = try? JSONEncoder().encode(keys) {
-                defaults.set(data, forKey: "clipboardShortcutKeys")
-            } else {
-                defaults.removeObject(forKey: "clipboardShortcutKeys")
-            }
-            NotificationCenter.default.post(name: .settingsChanged, object: nil)
-        }
-    }
-
-    @Published var clipboardViewMode: String = "grid" {
-        didSet {
-            guard !isLoading else { return }
-            defaults.set(clipboardViewMode, forKey: "clipboardViewMode")
-            NotificationCenter.default.post(name: .settingsChanged, object: nil)
-        }
-    }
-
-    @Published var clipboardPreviewLines: Int = 5 {
-        didSet {
-            guard !isLoading else { return }
-            defaults.set(clipboardPreviewLines, forKey: "clipboardPreviewLines")
-            NotificationCenter.default.post(name: .settingsChanged, object: nil)
-        }
-    }
-
-    @Published var clipboardFontSize: Double = 11 {
-        didSet {
-            guard !isLoading else { return }
-            defaults.set(clipboardFontSize, forKey: "clipboardFontSize")
-            NotificationCenter.default.post(name: .settingsChanged, object: nil)
-        }
-    }
-
-    @Published var clipboardClickAction: String = "copy" {
-        didSet {
-            guard !isLoading else { return }
-            defaults.set(clipboardClickAction, forKey: "clipboardClickAction")
-        }
-    }
-
-    @Published var clipboardAutoDelete: String = "never" {
-        didSet {
-            guard !isLoading else { return }
-            defaults.set(clipboardAutoDelete, forKey: "clipboardAutoDelete")
             NotificationCenter.default.post(name: .settingsChanged, object: nil)
         }
     }
@@ -312,13 +252,12 @@ class SettingsStore: ObservableObject {
     }
 
     private func loadSettings() {
-        shortcut = defaults.string(forKey: shortcutKey) ?? "⌥⌥⌥ L"
+        shortcut = defaults.string(forKey: shortcutKey) ?? "⌥⌥ L"
         editorFontName = defaults.string(forKey: "editorFontName") ?? "System Mono"
         let savedSize = defaults.double(forKey: "editorFontSize")
-        editorFontSize = savedSize > 0 ? savedSize : 14
+        editorFontSize = savedSize > 0 ? min(36, max(8, savedSize)) : 14
         appearanceOverride = defaults.string(forKey: "appearanceOverride") ?? "system"
-        let savedTheme = defaults.string(forKey: "syntaxTheme") ?? "itsypad"
-        syntaxTheme = SyntaxThemeRegistry.themes.contains(where: { $0.id == savedTheme }) ? savedTheme : "itsypad"
+        syntaxTheme = SyntaxThemeRegistry.theme(for: defaults.string(forKey: "syntaxTheme")).id
         showInDock = defaults.object(forKey: "showInDock") as? Bool ?? true
         showInMenuBar = defaults.object(forKey: "showInMenuBar") as? Bool ?? true
         newTabOnLaunch = defaults.bool(forKey: "newTabOnLaunch")
@@ -326,7 +265,7 @@ class SettingsStore: ObservableObject {
         highlightCurrentLine = defaults.bool(forKey: "highlightCurrentLine")
         indentUsingSpaces = defaults.object(forKey: "indentUsingSpaces") as? Bool ?? true
         let savedTabWidth = defaults.integer(forKey: "tabWidth")
-        tabWidth = savedTabWidth > 0 ? savedTabWidth : 4
+        tabWidth = savedTabWidth > 0 ? min(8, max(1, savedTabWidth)) : 4
         wordWrap = defaults.object(forKey: "wordWrap") as? Bool ?? true
         bulletListsEnabled = defaults.object(forKey: "bulletListsEnabled") as? Bool ?? true
         numberedListsEnabled = defaults.object(forKey: "numberedListsEnabled") as? Bool ?? true
@@ -334,14 +273,8 @@ class SettingsStore: ObservableObject {
         clickableLinks = defaults.object(forKey: "clickableLinks") as? Bool ?? true
         spellChecking = defaults.object(forKey: "spellChecking") as? Bool ?? true
         let savedLineSpacing = defaults.double(forKey: "lineSpacing")
-        lineSpacing = savedLineSpacing > 0 ? savedLineSpacing : 1.0
-        letterSpacing = defaults.double(forKey: "letterSpacing")
-        #if SWIFT_PACKAGE
-        icloudSync = false   // iCloud sync is unavailable in the no-Xcode build (see CloudSyncEngine)
-        #else
-        icloudSync = defaults.object(forKey: "icloudSync") as? Bool ?? true
-        #endif
-        clipboardEnabled = defaults.object(forKey: "clipboardEnabled") as? Bool ?? true
+        lineSpacing = savedLineSpacing > 0 ? min(2.0, max(1.0, savedLineSpacing)) : 1.0
+        letterSpacing = min(5.0, max(0.0, defaults.double(forKey: "letterSpacing")))
         if let data = defaults.data(forKey: shortcutKeysKey),
            let keys = try? JSONDecoder().decode(ShortcutKeys.self, from: data) {
             shortcutKeys = keys
@@ -351,19 +284,5 @@ class SettingsStore: ObservableObject {
         } else {
             shortcutKeys = ShortcutKeys(modifiers: 0, keyCode: 0, isTripleTap: true, tapModifier: "left-option")
         }
-
-        clipboardShortcut = defaults.string(forKey: "clipboardShortcut") ?? ""
-        if let data = defaults.data(forKey: "clipboardShortcutKeys"),
-           let keys = try? JSONDecoder().decode(ShortcutKeys.self, from: data) {
-            clipboardShortcutKeys = keys
-        }
-
-        clipboardViewMode = defaults.string(forKey: "clipboardViewMode") ?? "grid"
-        let savedPreviewLines = defaults.integer(forKey: "clipboardPreviewLines")
-        clipboardPreviewLines = savedPreviewLines > 0 ? savedPreviewLines : 5
-        let savedClipboardFontSize = defaults.double(forKey: "clipboardFontSize")
-        clipboardFontSize = savedClipboardFontSize > 0 ? savedClipboardFontSize : 11
-        clipboardClickAction = defaults.string(forKey: "clipboardClickAction") ?? "copy"
-        clipboardAutoDelete = defaults.string(forKey: "clipboardAutoDelete") ?? "never"
     }
 }
