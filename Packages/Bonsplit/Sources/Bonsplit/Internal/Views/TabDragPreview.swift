@@ -7,19 +7,27 @@ struct TabDragPreview: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
+    private var singleLineTitle: String {
+        tab.title
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+    }
+
     var body: some View {
         HStack(spacing: TabBarMetrics.contentSpacing) {
             if let iconName = tab.icon {
                 TabIconView(name: iconName, size: TabBarMetrics.iconSize)
             }
 
-            Text(tab.title)
+            Text(singleLineTitle)
                 .font(.system(size: TabBarMetrics.titleFontSize))
                 .lineLimit(1)
         }
         .padding(.horizontal, TabBarMetrics.tabHorizontalPadding)
-        .frame(maxWidth: appearance.tabMaxWidth)
+        .frame(maxWidth: appearance.tabMaxWidth.isFinite ? appearance.tabMaxWidth : nil)
         .frame(height: TabBarMetrics.tabHeight)
+        .fixedSize(horizontal: !appearance.tabMaxWidth.isFinite, vertical: false)
         .background(
             Capsule()
                 .fill(colorScheme == .dark

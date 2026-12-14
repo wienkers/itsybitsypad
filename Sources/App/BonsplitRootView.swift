@@ -29,20 +29,36 @@ private struct BonsplitEditorPane: View {
 
         Group {
             if let state = coordinator.editorState(for: tabID) {
-                if coordinator.isPreviewActive(for: tabID),
-                   let html = coordinator.previewHTML(for: tabID) {
-                    HSplitView {
-                        EditorContentView(editorState: state, isSelected: isSelected && isPaneFocused)
-                            .frame(minWidth: 140)
-                        MarkdownPreviewView(
-                            html: html,
-                            baseURL: coordinator.previewBaseURL(for: tabID),
-                            theme: coordinator.cssTheme
+                VStack(spacing: 0) {
+                    if let issue = coordinator.fileIssue(for: tabID) {
+                        FileSyncBannerView(
+                            issue: issue,
+                            isDark: coordinator.cssTheme.isDark,
+                            onCompare: { coordinator.compareConflictVersion(for: tabID) },
+                            onKeepLocal: { coordinator.keepLocalVersion(for: tabID) },
+                            onUseDisk: { coordinator.useDiskVersion(for: tabID) },
+                            onRevealBackups: { coordinator.revealConflictBackups(for: tabID) },
+                            onRecreate: { coordinator.recreateMissingFile(for: tabID) },
+                            onRetrySave: { coordinator.retrySave(for: tabID) },
+                            onSaveAs: { coordinator.saveAsFromBanner(for: tabID) }
                         )
-                        .frame(minWidth: 140)
                     }
-                } else {
-                    EditorContentView(editorState: state, isSelected: isSelected && isPaneFocused)
+
+                    if coordinator.isPreviewActive(for: tabID),
+                       let html = coordinator.previewHTML(for: tabID) {
+                        HSplitView {
+                            EditorContentView(editorState: state, isSelected: isSelected && isPaneFocused)
+                                .frame(minWidth: 140)
+                            MarkdownPreviewView(
+                                html: html,
+                                baseURL: coordinator.previewBaseURL(for: tabID),
+                                theme: coordinator.cssTheme
+                            )
+                            .frame(minWidth: 140)
+                        }
+                    } else {
+                        EditorContentView(editorState: state, isSelected: isSelected && isPaneFocused)
+                    }
                 }
             } else {
                 Text(String(localized: "editor.tab_not_found", defaultValue: "Tab not found"))

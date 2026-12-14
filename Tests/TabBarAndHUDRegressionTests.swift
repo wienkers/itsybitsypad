@@ -145,7 +145,14 @@ final class TabBarAndHUDRegressionTests: XCTestCase {
         let fileURL = directory.appendingPathComponent("note.txt")
         try "on disk".write(to: fileURL, atomically: true, encoding: .utf8)
         let scratch = TabData(name: "Scratch")
-        let file = TabData(name: fileURL.lastPathComponent, content: "unsaved", fileURL: fileURL, isDirty: true)
+        let file = TabData(
+            name: fileURL.lastPathComponent,
+            content: "unsaved",
+            fileURL: fileURL,
+            isDirty: true,
+            lastKnownDiskHash: FileSyncHash.sha256("on disk"),
+            lastKnownDiskByteCount: "on disk".utf8.count
+        )
         store.tabs = [scratch, file]
         store.selectedTabID = scratch.id
         let coordinator = EditorCoordinator(tabStore: store)
@@ -153,7 +160,7 @@ final class TabBarAndHUDRegressionTests: XCTestCase {
         let configuration = controller.configuration
         XCTAssertFalse(configuration.allowCloseTabs)
         XCTAssertEqual(configuration.appearance.tabMinWidth, 48)
-        XCTAssertEqual(configuration.appearance.tabMaxWidth, 170)
+        XCTAssertEqual(configuration.appearance.tabMaxWidth, .infinity)
         XCTAssertEqual(configuration.appearance.tabBarHeight, 34)
         XCTAssertEqual(configuration.appearance.tabSpacing, 4)
         XCTAssertEqual(TabBarMetrics.tabHorizontalPadding, 14)
@@ -232,11 +239,11 @@ final class TabBarAndHUDRegressionTests: XCTestCase {
     }
 
     @MainActor
-    func testPillsHugTheirTitleAndReserveTheSameWidthForSelectionAndDirtyStates() {
+    func testPillsHugFullTitlesWithoutEllipsesAndReserveSameWidthAcrossStates() {
         _ = NSApplication.shared
         var appearance = BonsplitConfiguration.Appearance.default
         appearance.tabMinWidth = 48
-        appearance.tabMaxWidth = 170
+        appearance.tabMaxWidth = .infinity
 
         func width(_ title: String, isSelected: Bool = false, isDirty: Bool = false) -> CGFloat {
             let view = TabItemView(
@@ -253,12 +260,17 @@ final class TabBarAndHUDRegressionTests: XCTestCase {
         }
 
         XCTAssertEqual(width("A"), 48, accuracy: 0.5)
-        XCTAssertEqual(width(String(repeating: "W", count: 100)), 170, accuracy: 0.5)
         let regularWidth = width("A medium tab")
+        let longTitle = "2026-12-14-long-air-sea-mesoscale-coupling-notes.md"
+        let longWidth = width(longTitle)
+        let veryLongWidth = width(String(repeating: "W", count: 100))
         XCTAssertGreaterThan(regularWidth, 48)
-        XCTAssertLessThan(regularWidth, 170)
+        XCTAssertGreaterThan(longWidth, 170)
+        XCTAssertGreaterThan(veryLongWidth, longWidth)
         XCTAssertEqual(width("A medium tab", isSelected: true), regularWidth, accuracy: 0.5)
         XCTAssertEqual(width("A medium tab", isSelected: true, isDirty: true), regularWidth, accuracy: 0.5)
+        XCTAssertEqual(width(longTitle, isSelected: true), longWidth, accuracy: 0.5)
+        XCTAssertEqual(width("Line one\nLine two"), width("Line one Line two"), accuracy: 0.5)
     }
 
     @MainActor
@@ -285,22 +297,37 @@ final class TabBarAndHUDRegressionTests: XCTestCase {
     }
 
     @MainActor
-    func testDirtyDotsAndReducedTransparencyHoverKeepTheirContrast() {
-        let states: [(selected: Bool, focused: Bool, windowKey: Bool, opacity: Float)] = [
-            (true, true, true, 0.58), (true, true, false, 0.48),
-            (true, false, true, 0.44), (false, true, true, 0.44),
-        ]
+    func testDirtyTabsRenderNoUnsavedDotAndReducedTransparencyHoverKeepsContrast() throws {
         var environment = EnvironmentValues()
         for scheme: ColorScheme in [.light, .dark] {
             environment.colorScheme = scheme
             let primaryOpacity = Color.primary.resolve(in: environment).opacity
-            for state in states {
-                let tab = TabItemView(tab: TabItem(title: "A", icon: nil, isDirty: true),
-                                      isSelected: state.selected, isFocused: state.focused, isWindowKey: state.windowKey,
-                                      appearance: .default, onSelect: {}, onClose: nil, contextMenuItems: { [] })
-                XCTAssertEqual(tab.dirtyDotFill.resolve(in: environment).opacity,
-                               primaryOpacity * state.opacity, accuracy: 0.0001)
-            }
+
+            let dirtyTab = TabItemView(
+                tab: TabItem(title: "Note.md", icon: nil, isDirty: true),
+                isSelected: true,
+                isFocused: true,
+                isWindowKey: true,
+                appearance: .default,
+                onSelect: {},
+                onClose: nil,
+                contextMenuItems: { [] }
+            ).environment(\.colorScheme, scheme)
+            let cleanTab = TabItemView(
+                tab: TabItem(title: "Note.md", icon: nil, isDirty: false),
+                isSelected: true,
+                isFocused: true,
+                isWindowKey: true,
+                appearance: .default,
+                onSelect: {},
+                onClose: nil,
+                contextMenuItems: { [] }
+            ).environment(\.colorScheme, scheme)
+
+            let dirtyImage = try XCTUnwrap(ImageRenderer(content: dirtyTab).nsImage?.tiffRepresentation)
+            let cleanImage = try XCTUnwrap(ImageRenderer(content: cleanTab).nsImage?.tiffRepresentation)
+            XCTAssertEqual(dirtyImage, cleanImage, "Dirty tabs must not render an unsaved indicator dot")
+
             let hoverFill = TabBarColors.hoverFill(for: scheme, reduceTransparency: false).resolve(in: environment)
             let accessibleFill = TabBarColors.hoverFill(for: scheme, reduceTransparency: true).resolve(in: environment)
             XCTAssertEqual(accessibleFill.opacity, primaryOpacity * (scheme == .dark ? 0.09 : 0.08), accuracy: 0.0001)
@@ -427,19 +454,26 @@ final class TabBarAndHUDRegressionTests: XCTestCase {
     }
 
     @MainActor
-    func testAutosaveClearsTheDirtyDotForAFileBackedTab() throws {
+    func testAutosaveUpdatesBaselineAndKeepsTabBarFreeOfDirtyIndicators() throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = TabStore(sessionURL: directory.appendingPathComponent("session.json"))
         let fileURL = directory.appendingPathComponent("autosave.txt")
         try "on disk".write(to: fileURL, atomically: true, encoding: .utf8)
-        let file = TabData(name: fileURL.lastPathComponent, content: "unsaved", fileURL: fileURL, isDirty: true)
+        let file = TabData(
+            name: fileURL.lastPathComponent,
+            content: "unsaved",
+            fileURL: fileURL,
+            isDirty: true,
+            lastKnownDiskHash: FileSyncHash.sha256("on disk"),
+            lastKnownDiskByteCount: "on disk".utf8.count
+        )
         let scratch = TabData(name: "Scratch", content: "scratch text", isDirty: true)
         store.tabs = [file, scratch]
         store.selectedTabID = file.id
         let coordinator = EditorCoordinator(tabStore: store)
         let pane = try XCTUnwrap(coordinator.controller.focusedPaneId)
-        XCTAssertEqual(coordinator.controller.tabs(inPane: pane).map(\.isDirty), [true, false])
+        XCTAssertEqual(coordinator.controller.tabs(inPane: pane).map(\.isDirty), [false, false])
 
         store.saveAll()
         coordinator.syncTabDirtyStates()
@@ -447,11 +481,12 @@ final class TabBarAndHUDRegressionTests: XCTestCase {
 
         XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), file.content)
         XCTAssertEqual(store.tabs.map(\.isDirty), [false, true])
+        XCTAssertEqual(store.tabs.first?.lastKnownDiskHash, FileSyncHash.sha256("unsaved"))
         XCTAssertEqual(coordinator.controller.tabs(inPane: pane).map(\.isDirty), [false, false])
     }
 
     @MainActor
-    func testRestoreReconciliationClearsTheDirtyDotWhenDiskAlreadyMatches() async throws {
+    func testRestoreReconciliationClearsInternalDirtyStateWhenDiskAlreadyMatches() async throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let fileURL = directory.appendingPathComponent("restored.txt")
@@ -464,12 +499,14 @@ final class TabBarAndHUDRegressionTests: XCTestCase {
         let store = TabStore(sessionURL: sessionURL)
         let coordinator = EditorCoordinator(tabStore: store)
         let pane = try XCTUnwrap(coordinator.controller.focusedPaneId)
-        XCTAssertEqual(coordinator.controller.selectedTab(inPane: pane)?.isDirty, true)
+        XCTAssertEqual(coordinator.controller.selectedTab(inPane: pane)?.isDirty, false)
         let reconciled = expectation(description: "Restored tab matches disk")
         let observation = store.$tabs.dropFirst().first(where: { $0.first?.isDirty == false })
             .sink { _ in reconciled.fulfill() }
         defer { observation.cancel() }
         await fulfillment(of: [reconciled], timeout: 2)
+        XCTAssertEqual(store.tabs.first?.isDirty, false)
+        XCTAssertEqual(store.tabs.first?.lastKnownDiskHash, FileSyncHash.sha256("already saved"))
         XCTAssertEqual(coordinator.controller.selectedTab(inPane: pane)?.isDirty, false)
     }
 

@@ -35,23 +35,28 @@ struct TabItemView: View {
         return .identity
     }
 
-    var dirtyDotFill: Color {
-        Color.primary.opacity(isActive ? 0.58 : (isSelected && isFocused ? 0.48 : 0.44))
+    private var singleLineTitle: String {
+        tab.title
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
     }
 
     var body: some View {
+        let hasMaxWidth = !tab.isPinned && appearance.tabMaxWidth.isFinite
+        let displayTitle = singleLineTitle
         HStack(spacing: TabBarMetrics.contentSpacing) {
             if let iconName = tab.icon {
                 TabIconView(name: iconName, size: TabBarMetrics.iconSize)
             }
 
-            Text(tab.title)
+            Text(displayTitle)
                 .font(.system(size: TabBarMetrics.titleFontSize, weight: .semibold))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .hidden()
                 .overlay(alignment: .center) {
-                    Text(tab.title)
+                    Text(displayTitle)
                         .font(.system(
                             size: TabBarMetrics.titleFontSize,
                             weight: isSelected && isFocused ? .semibold : .regular
@@ -69,10 +74,10 @@ struct TabItemView: View {
         .padding(.horizontal, TabBarMetrics.tabHorizontalPadding)
         .frame(
             minWidth: tab.isPinned ? nil : appearance.tabMinWidth,
-            maxWidth: tab.isPinned ? nil : appearance.tabMaxWidth
+            maxWidth: hasMaxWidth ? appearance.tabMaxWidth : nil
         )
         .frame(height: TabBarMetrics.tabHeight)
-        .fixedSize(horizontal: tab.isPinned, vertical: false)
+        .fixedSize(horizontal: !hasMaxWidth, vertical: false)
         .background {
             if isHovered && !isSelected {
                 Capsule().fill(TabBarColors.hoverFill(for: colorScheme, reduceTransparency: reduceTransparency))
@@ -85,15 +90,6 @@ struct TabItemView: View {
                     .allowsHitTesting(false)
             } else if isSelected {
                 Capsule().strokeBorder(TabBarColors.silverPassiveRim(for: colorScheme), lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
-        }
-        .overlay(alignment: .leading) {
-            if tab.isDirty {
-                Circle()
-                    .fill(dirtyDotFill)
-                    .frame(width: 4, height: 4)
-                    .padding(.leading, 5)
                     .allowsHitTesting(false)
             }
         }

@@ -58,6 +58,7 @@ class SyntaxHighlightCoordinator: NSObject, NSTextViewDelegate, NSTextStorageDel
 
     private var paragraphStyles: [ParagraphKey: NSParagraphStyle] = [:]
     private var spaceWidths: [FontKey: CGFloat] = [:]
+    private let tabUndoManager = UndoManager()
 
     override init() {
         super.init()
@@ -702,6 +703,10 @@ class SyntaxHighlightCoordinator: NSObject, NSTextViewDelegate, NSTextStorageDel
         guard let textView else { return }
         sanitiseTypingAttributes(in: textView)
         textView.updateLineHighlight()
+    }
+
+    func undoManager(for view: NSTextView) -> UndoManager? {
+        tabUndoManager
     }
 }
 

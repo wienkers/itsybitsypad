@@ -124,6 +124,7 @@ final class EditorTextView: NSTextView {
     @objc private func windowKeyStatusChanged() { invalidateLineHighlight() }
 
     var onTextChange: ((String) -> Void)?
+    var onCompositionCommitted: (() -> Void)?
     var shouldClaimFocus: (() -> Bool)?
     var initialScrollRange: NSRange?
     var isActiveTab: Bool = true
@@ -373,9 +374,12 @@ final class EditorTextView: NSTextView {
     }
 
     private func finishMarkedTextIfNeeded() {
-        guard !isComposingText, let coordinator = delegate as? SyntaxHighlightCoordinator else { return }
-        coordinator.scheduleHighlightIfNeeded()
-        coordinator.sanitiseTypingAttributes(in: self)
+        guard !isComposingText else { return }
+        if let coordinator = delegate as? SyntaxHighlightCoordinator {
+            coordinator.scheduleHighlightIfNeeded()
+            coordinator.sanitiseTypingAttributes(in: self)
+        }
+        onCompositionCommitted?()
     }
 
     override func insertText(_ insertString: Any, replacementRange: NSRange) {

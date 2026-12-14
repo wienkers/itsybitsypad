@@ -132,6 +132,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
     private var recentFilesMenu: NSMenu?
     private var autosaveTimer: Timer?
     private var windowKeyObservers: [Any] = []
+    private var sleepObservers: [Any] = []
     private var pendingFileURLs: [URL] = []
     private var tabSwitchMonitor: Any?
     private var globalSearchController: GlobalSearchController?
@@ -224,6 +225,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
 
     @objc private func editorWindowWillClose(_ note: Notification) {
         globalSearchController?.dismiss()
+        autosaveAllAsync()
         windowWasVisible = false
         DispatchQueue.main.async { [weak self] in
             self?.updateDockVisibility()
@@ -250,8 +252,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        editorCoordinator?.saveActiveTabCursor()
-        TabStore.shared.saveSession()
+        autosaveAllSynchronously()
         MarkdownPreviewView.cleanupAllTempFiles()
     }
 
@@ -493,6 +494,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
         // (focused or not) it hides; otherwise it shows and takes focus.
         if window.isVisible {
             globalSearchController?.dismiss()
+            autosaveAllAsync()
             windowWasVisible = false
             window.orderOut(nil)
             updateDockVisibility()
@@ -605,7 +607,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
     // MARK: - Menu actions
 
     @objc private func quitApp() {
-        TabStore.shared.saveSession()
         NSApp.terminate(nil)
     }
 
@@ -627,28 +628,68 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
 
     // MARK: - Autosave
 
-    /// Autosave triggers: every minute, and whenever the editor window gains or loses key
-    /// focus (i.e. you switch to or from Notepad). Closing a tab autosaves via confirmCloseTab.
+    /// Autosave & reconciliation triggers:
+    /// - Typing idle (3 s) and continuous ceiling (15 s) per file-backed tab in `EditorCoordinator`.
+    /// - Losing key focus or hiding the HUD flushes eligible dirty tabs asynchronously.
+    /// - Gaining key focus or activating the app re-arms dropped watchers and reconciles open files against disk/iCloud.
+    /// - Sleep, power-off, and quit flush eligible local-ahead tabs synchronously and persist `session.json`.
     private func setupAutosave() {
         autosaveTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.autosaveAll() }
+            MainActor.assumeIsolated { self?.autosaveAllAsync() }
         }
         let nc = NotificationCenter.default
-        for name in [NSWindow.didResignKeyNotification, NSWindow.didBecomeKeyNotification] {
-            let obs = nc.addObserver(forName: name, object: editorWindow, queue: .main) { [weak self] _ in
+        let resignObs = nc.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: editorWindow,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.updateEditorKeyState()
+                self?.autosaveAllAsync()
+            }
+        }
+        let becomeObs = nc.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: editorWindow,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.updateEditorKeyState()
+                self?.editorCoordinator?.reconcileAndFlushOnFocusGain()
+            }
+        }
+        let appActiveObs = nc.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.editorCoordinator?.reconcileAndFlushOnFocusGain()
+            }
+        }
+        windowKeyObservers.append(contentsOf: [resignObs, becomeObs, appActiveObs])
+
+        let wsnc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.willPowerOffNotification] {
+            let obs = wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.updateEditorKeyState()
-                    self?.autosaveAll()
+                    self?.autosaveAllSynchronously()
                 }
             }
-            windowKeyObservers.append(obs)
+            sleepObservers.append(obs)
         }
     }
 
-    private func autosaveAll() {
+    private func autosaveAllAsync() {
+        editorCoordinator?.saveActiveTabCursor()
+        TabStore.shared.saveAllAsync()
+    }
+
+    private func autosaveAllSynchronously() {
+        editorCoordinator?.commitAllActiveCompositions()
         editorCoordinator?.saveActiveTabCursor()
         TabStore.shared.saveAll()
-        editorCoordinator?.syncTabDirtyStates()
+        TabStore.shared.saveSession()
     }
 
     @objc func findAction(_ sender: NSMenuItem) {

@@ -63,8 +63,7 @@ struct SessionRestorer {
 
     @MainActor
     private func register(_ tab: TabData, inPane pane: PaneID?, result: inout SessionRestoreResult) {
-        let showsModifiedDot = tab.fileURL != nil && tab.isDirty
-        guard let id = controller.createTab(title: tab.name, icon: nil, isDirty: showsModifiedDot, inPane: pane) else { return }
+        guard let id = controller.createTab(title: tab.name, icon: nil, isDirty: false, inPane: pane) else { return }
         result.tabIDMap[tab.id] = id
         result.reverseMap[id] = tab.id
         if let url = tab.fileURL { watchFile?(url, tab.id) }

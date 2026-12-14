@@ -1,10 +1,14 @@
+import Bonsplit
 import Cocoa
 import Combine
 import SwiftUI
-import Bonsplit
 
 @Observable
 final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
+    private static let idleAutosaveDelay: TimeInterval = 3.0
+    private static let maxDirtyAutosaveCeiling: TimeInterval = 15.0
+    private static let imeDeferralDelay: TimeInterval = 1.0
+
     let controller: BonsplitController
     private let tabStore: TabStore
     private let fileWatcher = FileWatcher()
@@ -19,10 +23,17 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     private var settingsObserver: Any?
     private var fileDropObserver: Any?
     private var editorFocusObserver: Any?
-    @ObservationIgnored private var restoredDirtyStateObservation: AnyCancellable?
+    @ObservationIgnored private var fileIssuesObservation: AnyCancellable?
+    @ObservationIgnored private var idleAutosaveTimers: [UUID: DispatchWorkItem] = [:]
+    @ObservationIgnored private var firstDirtyTimestamps: [UUID: Date] = [:]
+    @ObservationIgnored private var deferredExternalReloads: [UUID: String] = [:]
+    @ObservationIgnored private var tabsWithPendingComposition = Set<UUID>()
+    @ObservationIgnored private var alreadyArchivedScratchCloses = Set<UUID>()
+    @ObservationIgnored private var isApplyingExternalContent = false
 
     private let previewManager = MarkdownPreviewManager()
     private var previewRevision = 0
+    private var fileIssueRevision = 0
     private var editorSettings = EditorSettings(SettingsStore.shared)
 
     private struct EditorSettings: Equatable {
@@ -80,7 +91,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         config.newTabPosition = .end
         config.appearance.tabBarHeight = 34
         config.appearance.tabMinWidth = 48
-        config.appearance.tabMaxWidth = 170
+        config.appearance.tabMaxWidth = .infinity
         config.appearance.tabSpacing = 4
 
         controller = BonsplitController(configuration: config)
@@ -98,6 +109,21 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         controller.tabBarTrailingAccessory = { [weak self] paneID in
             guard let self else { return AnyView(EmptyView()) }
             return AnyView(TabBarAccessoryView(coordinator: self, paneID: paneID))
+        }
+
+        fileIssuesObservation = tabStore.$fileIssues.sink { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.fileIssueRevision &+= 1
+            }
+        }
+
+        tabStore.onExternalCleanReload = { [weak self] tabID, diskContent in
+            self?.applyExternalContentToUI(tabID: tabID, newContent: diskContent, registerUndo: false)
+        }
+
+        tabStore.onFileWritten = { [weak self] tabID, _ in
+            self?.cancelFileAutosave(for: tabID)
+            self?.fileWatcher.rearmAllIfNeeded()
         }
 
         restoreSession()
@@ -146,6 +172,9 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     }
 
     deinit {
+        for timer in idleAutosaveTimers.values {
+            timer.cancel()
+        }
         fileWatcher.stopAll()
         if let observer = settingsObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -186,6 +215,16 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     private func createEditorState(for tab: TabData) -> EditorState {
         let state = EditorStateFactory.create(for: tab)
         wireUpTextChanges(textView: state.textView, tabID: tab.id)
+        let weakTextView = state.textView
+        state.textView.onCompositionCommitted = { [weak self, weak weakTextView] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.tabsWithPendingComposition.remove(tab.id) != nil, let tv = weakTextView {
+                    self.propagateCommittedTextChange(tv.string, tabID: tab.id)
+                }
+                self.flushDeferredExternalReload(for: tab.id)
+            }
+        }
         state.textView.shouldClaimFocus = { [weak self] in
             MainActor.assumeIsolated { self?.selectedTabStoreID() == tab.id }
         }
@@ -194,30 +233,102 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
 
     @MainActor
     private func wireUpTextChanges(textView: EditorTextView, tabID: UUID) {
-        textView.onTextChange = { [weak self] text in
-            guard let self else { return }
-            guard let tabIndex = self.tabStore.tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        textView.onTextChange = { [weak self, weak textView] text in
+            guard let self, !self.isApplyingExternalContent else { return }
+            if textView?.isComposingText == true {
+                self.tabsWithPendingComposition.insert(tabID)
+                return
+            }
+            self.tabsWithPendingComposition.remove(tabID)
+            self.propagateCommittedTextChange(text, tabID: tabID)
+        }
+    }
 
-            let oldName = self.tabStore.tabs[tabIndex].name
-            let oldShowsDirty = self.tabStore.tabs[tabIndex].fileURL != nil && self.tabStore.tabs[tabIndex].isDirty
+    @MainActor
+    private func propagateCommittedTextChange(_ text: String, tabID: UUID) {
+        guard let tabIndex = tabStore.tabs.firstIndex(where: { $0.id == tabID }) else { return }
 
-            self.tabStore.updateContent(id: tabID, content: text, knownCharacterEdit: true)
+        let oldName = tabStore.tabs[tabIndex].name
 
-            if let bonsplitID = self.tabIDMap[tabID] {
-                let tab = self.tabStore.tabs[tabIndex]
-                let newShowsDirty = tab.fileURL != nil && tab.isDirty
-                // Only update Bonsplit tab bar when visible properties changed
-                if tab.name != oldName || newShowsDirty != oldShowsDirty {
-                    self.controller.updateTab(bonsplitID, title: tab.name, isDirty: newShowsDirty)
-                }
-                self.previewManager.scheduleUpdate(
-                    for: bonsplitID,
-                    content: tab.content,
-                    fileURL: tab.fileURL,
-                    theme: self.cssTheme
-                ) { [weak self] in self?.previewRevision += 1 }
+        tabStore.updateContent(id: tabID, content: text, knownCharacterEdit: true)
+
+        let tab = tabStore.tabs[tabIndex]
+        if tab.fileURL != nil {
+            if tab.isDirty {
+                scheduleFileAutosave(for: tabID)
+            } else {
+                cancelFileAutosave(for: tabID)
             }
         }
+
+        if let bonsplitID = tabIDMap[tabID] {
+            if tab.name != oldName {
+                controller.updateTab(bonsplitID, title: tab.name, isDirty: false)
+            }
+            previewManager.scheduleUpdate(
+                for: bonsplitID,
+                content: tab.content,
+                fileURL: tab.fileURL,
+                theme: cssTheme
+            ) { [weak self] in self?.previewRevision += 1 }
+        }
+    }
+
+    // MARK: - Debounced file autosave (IME-safe)
+
+    @MainActor
+    private func scheduleFileAutosave(for tabID: UUID) {
+        idleAutosaveTimers.removeValue(forKey: tabID)?.cancel()
+        let now = Date()
+        let firstDirty = firstDirtyTimestamps[tabID] ?? now
+        firstDirtyTimestamps[tabID] = firstDirty
+
+        let elapsed = now.timeIntervalSince(firstDirty)
+        let delay = max(0.25, min(Self.idleAutosaveDelay, Self.maxDirtyAutosaveCeiling - elapsed))
+
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.idleAutosaveTimers.removeValue(forKey: tabID)
+
+                if let bonsplitID = self.tabIDMap[tabID],
+                   self.editorStates[bonsplitID]?.textView.isComposingText == true {
+                    self.rescheduleAutosaveAfterIME(for: tabID)
+                    return
+                }
+
+                self.firstDirtyTimestamps.removeValue(forKey: tabID)
+                self.tabStore.saveTabAsync(id: tabID)
+            }
+        }
+        idleAutosaveTimers[tabID] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    @MainActor
+    private func rescheduleAutosaveAfterIME(for tabID: UUID) {
+        idleAutosaveTimers.removeValue(forKey: tabID)?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.idleAutosaveTimers.removeValue(forKey: tabID)
+                if let bonsplitID = self.tabIDMap[tabID],
+                   self.editorStates[bonsplitID]?.textView.isComposingText == true {
+                    self.rescheduleAutosaveAfterIME(for: tabID)
+                    return
+                }
+                self.firstDirtyTimestamps.removeValue(forKey: tabID)
+                self.tabStore.saveTabAsync(id: tabID)
+            }
+        }
+        idleAutosaveTimers[tabID] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.imeDeferralDelay, execute: work)
+    }
+
+    @MainActor
+    private func cancelFileAutosave(for tabID: UUID) {
+        idleAutosaveTimers.removeValue(forKey: tabID)?.cancel()
+        firstDirtyTimestamps.removeValue(forKey: tabID)
     }
 
     // MARK: - Lookup helpers
@@ -229,6 +340,12 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
             editorStates[bonsplitTabID] = createEditorState(for: tab)
         }
         return editorStates[bonsplitTabID]
+    }
+
+    func fileIssue(for bonsplitTabID: TabID) -> TabFileIssue? {
+        _ = fileIssueRevision
+        guard let storeID = reverseMap[bonsplitTabID] else { return nil }
+        return tabStore.fileIssues[storeID]
     }
 
     private func tabData(for bonsplitTabID: TabID) -> TabData? {
@@ -355,8 +472,8 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
 
     @MainActor
     func openFile(url: URL) {
-        // Check if already open
-        if let existing = tabStore.tabs.first(where: { $0.fileURL == url }) {
+        // Check if already open by canonical file identity
+        if let existing = tabStore.tabs.first(where: { CanonicalFileIdentity.matches($0.fileURL, url) }) {
             if let bonsplitID = tabIDMap[existing.id] {
                 controller.selectTab(bonsplitID)
             }
@@ -366,14 +483,15 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
 
         _ = url.startAccessingSecurityScopedResource()
         tabStore.openFile(url: url)
-        guard let newTab = tabStore.tabs.last, newTab.fileURL == url else {
+        guard let newTab = tabStore.tabs.last,
+              CanonicalFileIdentity.matches(newTab.fileURL, url) else {
             url.stopAccessingSecurityScopedResource()
             return
         }
         if let bonsplitTabID = controller.createTab(
             title: newTab.name,
             icon: nil,
-            isDirty: newTab.fileURL != nil && newTab.isDirty
+            isDirty: false
         ) {
             tabIDMap[newTab.id] = bonsplitTabID
             reverseMap[bonsplitTabID] = newTab.id
@@ -398,11 +516,12 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     private func saveSelectedFile(saveAs: Bool) {
         guard let id = selectedTabStoreID(),
               let bonsplitID = tabIDMap[id] else { return }
+        cancelFileAutosave(for: id)
         let oldURL = tabData(for: bonsplitID)?.fileURL
         if saveAs { tabStore.saveFileAs(id: id) } else { tabStore.saveFile(id: id) }
         guard let tab = tabData(for: bonsplitID) else { return }
-        controller.updateTab(bonsplitID, title: tab.name, isDirty: tab.fileURL != nil && tab.isDirty)
-        if oldURL != tab.fileURL {
+        controller.updateTab(bonsplitID, title: tab.name, isDirty: false)
+        if !CanonicalFileIdentity.matches(oldURL, tab.fileURL) {
             if let oldURL { fileWatcher.stop(url: oldURL) }
             if let fileURL = tab.fileURL { startWatching(url: fileURL, tabID: id) }
             applyLanguage(tab.language, tabStoreID: id)
@@ -411,6 +530,123 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
             }
         }
     }
+
+    // MARK: - Conflict & sync banner actions
+
+    @MainActor
+    func compareConflictVersion(for bonsplitTabID: TabID) {
+        guard let tabStoreID = reverseMap[bonsplitTabID],
+              let tab = tabStore.tabs.first(where: { $0.id == tabStoreID }),
+              case .conflict(let conflict) = tabStore.fileIssues[tabStoreID] else { return }
+
+        saveCursorForSelectedTab()
+        let pane = controller.allPaneIds.first { paneID in
+            controller.tabs(inPane: paneID).contains { $0.id == bonsplitTabID }
+        } ?? controller.focusedPaneId
+
+        if let diskText = conflict.diskContent {
+            let copyTitle = String(
+                localized: "tab.conflict_copy",
+                defaultValue: "\(tab.name) (disk copy)"
+            )
+            openScratchComparisonTab(
+                title: copyTitle,
+                content: diskText,
+                language: tab.language,
+                inPane: pane
+            )
+        }
+
+        for (index, version) in conflict.cloudVersions.enumerated() {
+            guard let text = version.text, version.hash != conflict.diskHash else { continue }
+            let fallbackDevice = String(
+                localized: "tab.icloud_device_fallback",
+                defaultValue: "iCloud \(index + 1)"
+            )
+            let device = version.localizedNameOfSavingComputer ?? fallbackDevice
+            let title = String(
+                localized: "tab.icloud_conflict_copy",
+                defaultValue: "\(tab.name) (\(device))"
+            )
+            openScratchComparisonTab(
+                title: title,
+                content: text,
+                language: tab.language,
+                inPane: pane
+            )
+        }
+    }
+
+    @MainActor
+    private func openScratchComparisonTab(title: String, content: String, language: String, inPane pane: PaneID?) {
+        let scratch = tabStore.addScratchTab(
+            name: title,
+            content: content,
+            language: language,
+            languageLocked: true
+        )
+        if let newBonsplitID = controller.createTab(
+            title: scratch.name,
+            icon: nil,
+            isDirty: false,
+            inPane: pane
+        ) {
+            tabIDMap[scratch.id] = newBonsplitID
+            reverseMap[newBonsplitID] = scratch.id
+            editorStates[newBonsplitID] = createEditorState(for: scratch)
+            controller.selectTab(newBonsplitID)
+        }
+    }
+
+    @MainActor
+    func keepLocalVersion(for bonsplitTabID: TabID) {
+        guard let tabStoreID = reverseMap[bonsplitTabID] else { return }
+        cancelFileAutosave(for: tabStoreID)
+        _ = tabStore.resolveConflictKeepLocal(id: tabStoreID)
+    }
+
+    @MainActor
+    func useDiskVersion(for bonsplitTabID: TabID) {
+        guard let tabStoreID = reverseMap[bonsplitTabID] else { return }
+        cancelFileAutosave(for: tabStoreID)
+        if let diskText = tabStore.resolveConflictUseDisk(id: tabStoreID) {
+            applyExternalContentToUI(tabID: tabStoreID, newContent: diskText, registerUndo: true)
+        }
+    }
+
+    @MainActor
+    func revealConflictBackups(for bonsplitTabID: TabID) {
+        guard let tabStoreID = reverseMap[bonsplitTabID],
+              case .conflict(let conflict) = tabStore.fileIssues[tabStoreID],
+              let urls = conflict.archiveReceipt?.allSnapshotURLs,
+              !urls.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+
+    @MainActor
+    func recreateMissingFile(for bonsplitTabID: TabID) {
+        guard let tabStoreID = reverseMap[bonsplitTabID] else { return }
+        cancelFileAutosave(for: tabStoreID)
+        if tabStore.recreateMissingFile(id: tabStoreID),
+           let url = tabData(for: bonsplitTabID)?.fileURL {
+            startWatching(url: url, tabID: tabStoreID)
+        }
+    }
+
+    @MainActor
+    func retrySave(for bonsplitTabID: TabID) {
+        guard let tabStoreID = reverseMap[bonsplitTabID] else { return }
+        cancelFileAutosave(for: tabStoreID)
+        _ = tabStore.saveFile(id: tabStoreID)
+    }
+
+    @MainActor
+    func saveAsFromBanner(for bonsplitTabID: TabID) {
+        controller.selectTab(bonsplitTabID)
+        saveFileAs()
+    }
+
+    // MARK: - Tab closing & navigation
 
     @MainActor
     func closeCurrentTab() {
@@ -543,6 +779,11 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
             if state.textView.window?.firstResponder === state.textView {
                 state.textView.window?.makeFirstResponder(nil)
             }
+            // Flush dirty file-backed tab asynchronously on tab switch unless IME composition is active.
+            if !state.textView.isComposingText {
+                cancelFileAutosave(for: previousID)
+                tabStore.saveTabAsync(id: previousID)
+            }
         }
         previousBonsplitTabID = id
         tabStore.selectedTabID = tabStoreID
@@ -562,6 +803,10 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     ) {
         MainActor.assumeIsolated {
             guard let tabStoreID = reverseMap[tabId] else { return }
+            cancelFileAutosave(for: tabStoreID)
+            deferredExternalReloads.removeValue(forKey: tabStoreID)
+            tabsWithPendingComposition.remove(tabStoreID)
+            let skipDuplicateScratchArchive = alreadyArchivedScratchCloses.remove(tabStoreID) != nil
             if let fileURL = tabStore.tabs.first(where: { $0.id == tabStoreID })?.fileURL {
                 fileWatcher.stop(url: fileURL)
             }
@@ -572,6 +817,12 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
             }
             tabIDMap.removeValue(forKey: tabStoreID)
             reverseMap.removeValue(forKey: tabId)
+            if skipDuplicateScratchArchive,
+               let idx = tabStore.tabs.firstIndex(where: { $0.id == tabStoreID }),
+               tabStore.tabs[idx].fileURL == nil {
+                // Already verified archived in `confirmCloseTab`; clear before store removal so we don't write twice.
+                tabStore.tabs[idx].content = ""
+            }
             tabStore.closeTab(id: tabStoreID)
 
             if controller.allTabIds.isEmpty, let fallbackTab = tabStore.selectedTab ?? tabStore.tabs.first {
@@ -579,7 +830,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
                 if let bonsplitTabID = controller.createTab(
                     title: fallbackTab.name,
                     icon: nil,
-                    isDirty: fallbackTab.fileURL != nil && fallbackTab.isDirty,
+                    isDirty: false,
                     inPane: targetPane
                 ) {
                     tabIDMap[fallbackTab.id] = bonsplitTabID
@@ -605,7 +856,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         MainActor.assumeIsolated {
             guard !isRestoringLayout else { return }
 
-            // New panes must never be empty — create an untitled tab
+            // New panes must never be empty – create an untitled tab
             tabStore.addNewTab()
             guard let newTab = tabStore.tabs.last else { return }
             if let bonsplitTabID = controller.createTab(
@@ -761,9 +1012,25 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     }
 
     @MainActor
+    func commitAllActiveCompositions() {
+        for (bonsplitID, state) in editorStates where state.textView.hasMarkedText() {
+            state.textView.unmarkText()
+            if let storeID = reverseMap[bonsplitID], tabsWithPendingComposition.remove(storeID) != nil {
+                propagateCommittedTextChange(state.textView.string, tabID: storeID)
+            }
+        }
+    }
+
+    @MainActor
     func saveActiveTabCursor() {
         saveCursorForSelectedTab()
         tabStore.currentLayout = LayoutSerializer.captureLayout(controller: controller, tabIDMap: tabIDMap)
+    }
+
+    @MainActor
+    func reconcileAndFlushOnFocusGain() {
+        fileWatcher.rearmAllIfNeeded()
+        tabStore.reconcileOpenFilesAsync()
     }
 
     // MARK: - Private helpers
@@ -786,22 +1053,51 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     }
 
     func confirmCloseTab(_ tab: TabData) -> Bool {
-        guard tab.fileURL != nil, tab.isDirty else { return true }
-        guard !tabStore.pendingDiskReconciliation.contains(tab.id) else { return false }
-        let saved = tabStore.saveFile(id: tab.id)
-        if !saved, let current = tabStore.tabs.first(where: { $0.id == tab.id }), current.isDirty {
-            if NSApp != nil, NSApp.windows.contains(where: \.isVisible) {
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = String(
-                    localized: "alert.save_failed.title",
-                    defaultValue: "Could not save \"\(current.name)\"."
+        MainActor.assumeIsolated {
+            if let bonsplitID = tabIDMap[tab.id],
+               let tv = editorStates[bonsplitID]?.textView,
+               tv.hasMarkedText() {
+                tv.unmarkText()
+                if tabsWithPendingComposition.remove(tab.id) != nil {
+                    propagateCommittedTextChange(tv.string, tabID: tab.id)
+                }
+            }
+        }
+        let latest = tabStore.tabs.first(where: { $0.id == tab.id }) ?? tab
+
+        guard latest.fileURL != nil else {
+            if !latest.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && latest.content != TabStore.welcomeContent {
+                let archived = tabStore.conflictArchive.archiveClosedScratchNote(
+                    tabID: latest.id,
+                    name: latest.name,
+                    content: latest.content
                 )
-                alert.informativeText = String(
-                    localized: "alert.save_failed.message",
-                    defaultValue: "The tab was kept open so your changes are not lost."
-                )
-                alert.runModal()
+                guard archived else { return false }
+                MainActor.assumeIsolated {
+                    _ = alreadyArchivedScratchCloses.insert(latest.id)
+                }
+            }
+            return true
+        }
+        if tabStore.hasBlockingFileIssue(id: latest.id) {
+            MainActor.assumeIsolated {
+                if let bonsplitID = tabIDMap[latest.id] {
+                    controller.selectTab(bonsplitID)
+                }
+            }
+            return false
+        }
+        guard latest.isDirty || tabStore.hasInFlightSave(id: latest.id) else { return true }
+
+        MainActor.assumeIsolated { cancelFileAutosave(for: latest.id) }
+        let saved = tabStore.saveFile(id: latest.id)
+        if !saved, let current = tabStore.tabs.first(where: { $0.id == latest.id }),
+           current.isDirty || tabStore.hasBlockingFileIssue(id: latest.id) {
+            MainActor.assumeIsolated {
+                if let bonsplitID = tabIDMap[latest.id] {
+                    controller.selectTab(bonsplitID)
+                }
             }
             return false
         }
@@ -812,67 +1108,85 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     func syncTabDirtyStates() {
         for tab in tabStore.tabs {
             guard let bonsplitID = tabIDMap[tab.id] else { continue }
-            controller.updateTab(bonsplitID, title: tab.name, isDirty: tab.fileURL != nil && tab.isDirty)
+            controller.updateTab(bonsplitID, title: tab.name, isDirty: false)
         }
     }
 
     @MainActor
     private func reconcileRestoredFiles() {
-        var pending = tabStore.pendingDiskReconciliation
-        if !pending.isEmpty {
-            // Reconciliation also publishes dirty-state changes that do not reload editor text.
-            restoredDirtyStateObservation = tabStore.$tabs.dropFirst().sink { [weak self] tabs in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    for tab in tabs where pending.contains(tab.id) {
-                        guard let id = self.tabIDMap[tab.id] else { continue }
-                        self.controller.updateTab(id, isDirty: tab.fileURL != nil && tab.isDirty)
-                    }
-                    pending.formIntersection(self.tabStore.pendingDiskReconciliation)
-                    if pending.isEmpty { self.restoredDirtyStateObservation = nil }
-                }
-            }
-        }
         tabStore.reconcileRestoredFiles(
             onCleanReload: { [weak self] tabID, diskContent in
-                self?.applyDiskContentToUI(tabID: tabID, newContent: diskContent)
+                self?.applyExternalContentToUI(tabID: tabID, newContent: diskContent, registerUndo: false)
             },
-            onDirtyConflict: { [weak self] conflict in
-                guard let self, NSApp != nil, NSApp.windows.contains(where: \.isVisible) else { return }
-                let alert = NSAlert()
-                alert.messageText = String(
-                    localized: "alert.file_changed.title",
-                    defaultValue: "\"\(conflict.tabName)\" has been modified externally."
-                )
-                alert.informativeText = String(
-                    localized: "alert.file_changed.message",
-                    defaultValue: "Do you want to reload it from disk or keep your changes?"
-                )
-                alert.addButton(withTitle: String(localized: "alert.file_changed.reload", defaultValue: "Reload"))
-                alert.addButton(withTitle: String(localized: "alert.file_changed.keep", defaultValue: "Keep my changes"))
-                alert.alertStyle = .informational
-                if alert.runModal() == .alertFirstButtonReturn {
-                    self.tabStore.replaceFromDisk(id: conflict.tabID, content: conflict.diskContent)
-                    self.applyDiskContentToUI(tabID: conflict.tabID, newContent: conflict.diskContent)
-                } else {
-                    self.tabStore.allowAutosaveAfterConflictKeepLocal(id: conflict.tabID)
-                }
-            }
+            onDirtyConflict: nil
         )
         syncTabDirtyStates()
     }
 
     @MainActor
-    private func applyDiskContentToUI(tabID: UUID, newContent: String) {
+    private func flushDeferredExternalReload(for tabID: UUID) {
+        guard let pending = deferredExternalReloads.removeValue(forKey: tabID) else { return }
+        // Only apply if the user has not diverged locally from the clean state in the meantime.
+        guard let tab = tabStore.tabs.first(where: { $0.id == tabID }), !tab.isDirty else { return }
+        applyExternalContentToUI(tabID: tabID, newContent: pending, registerUndo: false)
+    }
+
+    @MainActor
+    private func applyExternalContentToUI(tabID: UUID, newContent: String, registerUndo: Bool) {
         guard let bonsplitID = tabIDMap[tabID], let current = tabData(for: bonsplitID) else { return }
+        cancelFileAutosave(for: tabID)
+
         if let state = editorStates[bonsplitID] {
-            let cursor = state.textView.selectedRange().location
-            state.textView.string = newContent
-            let length = state.textView.textStorage?.length ?? 0
-            state.textView.setSelectedRange(NSRange(location: min(cursor, length), length: 0))
+            if !registerUndo && state.textView.isComposingText {
+                deferredExternalReloads[tabID] = newContent
+                return
+            }
+            deferredExternalReloads.removeValue(forKey: tabID)
+
+            let previousSelection = state.textView.selectedRange()
+            let clipView = state.scrollView.contentView
+            let previousScrollOrigin = clipView.bounds.origin
+
+            isApplyingExternalContent = true
+            defer { isApplyingExternalContent = false }
+
+            if let storage = state.textView.textStorage {
+                let fullRange = NSRange(location: 0, length: storage.length)
+                if registerUndo {
+                    let undo = state.textView.undoManager
+                    undo?.beginUndoGrouping()
+                    if state.textView.shouldChangeText(in: fullRange, replacementString: newContent) {
+                        storage.replaceCharacters(in: fullRange, with: newContent)
+                        state.textView.didChangeText()
+                    }
+                    undo?.setActionName(String(localized: "undo.reload_from_disk", defaultValue: "Reload from disk"))
+                    undo?.endUndoGrouping()
+                } else {
+                    state.textView.undoManager?.disableUndoRegistration()
+                    storage.replaceCharacters(in: fullRange, with: newContent)
+                    state.textView.didChangeText()
+                    state.textView.undoManager?.enableUndoRegistration()
+                    state.textView.undoManager?.removeAllActions()
+                }
+            } else {
+                state.textView.string = newContent
+            }
+
+            let newLength = state.textView.textStorage?.length ?? 0
+            let clampedLocation = min(previousSelection.location, newLength)
+            let clampedLength = min(previousSelection.length, max(0, newLength - clampedLocation))
+            state.textView.setSelectedRange(NSRange(location: clampedLocation, length: clampedLength))
+
+            state.highlightCoordinator.rehighlight()
             state.highlightCoordinator.scheduleHighlightIfNeeded()
             state.textView.invalidateLineHighlight()
+
+            let maxScrollY = max(0, state.textView.frame.height - clipView.bounds.height)
+            let restoredOrigin = NSPoint(x: previousScrollOrigin.x, y: min(previousScrollOrigin.y, maxScrollY))
+            clipView.scroll(to: restoredOrigin)
+            state.scrollView.reflectScrolledClipView(clipView)
         }
+
         controller.updateTab(bonsplitID, title: current.name, isDirty: false)
         previewManager.scheduleUpdate(for: bonsplitID, content: newContent, fileURL: current.fileURL, theme: cssTheme) {
             [weak self] in self?.previewRevision += 1
@@ -884,43 +1198,9 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     @MainActor
     private func startWatching(url: URL, tabID: UUID) {
         fileWatcher.watch(url: url) { [weak self] in
-            self?.handleFileChanged(tabID: tabID)
-        }
-    }
-
-    @MainActor
-    private func handleFileChanged(tabID: UUID) {
-        guard let bonsplitID = tabIDMap[tabID], let previous = tabData(for: bonsplitID),
-              let fileURL = previous.fileURL else { return }
-
-        // Atomic saves replace the watched inode even if the content is identical.
-        startWatching(url: fileURL, tabID: tabID)
-        guard let newContent = try? String(contentsOf: fileURL, encoding: .utf8),
-              previous.content != newContent else { return }
-
-        if previous.isDirty {
-            let alert = NSAlert()
-            alert.messageText = String(localized: "alert.file_changed.title", defaultValue: "\"\(previous.name)\" has been modified externally.")
-            alert.informativeText = String(localized: "alert.file_changed.message", defaultValue: "Do you want to reload it from disk or keep your changes?")
-            alert.addButton(withTitle: String(localized: "alert.file_changed.reload", defaultValue: "Reload"))
-            alert.addButton(withTitle: String(localized: "alert.file_changed.keep", defaultValue: "Keep my changes"))
-            alert.alertStyle = .informational
-            guard alert.runModal() == .alertFirstButtonReturn,
-                  tabData(for: bonsplitID)?.fileURL == fileURL else { return }
-        }
-
-        tabStore.replaceFromDisk(id: tabID, content: newContent)
-        if let state = editorStates[bonsplitID] {
-            let cursor = state.textView.selectedRange().location
-            state.textView.string = newContent
-            let length = state.textView.textStorage?.length ?? 0
-            state.textView.setSelectedRange(NSRange(location: min(cursor, length), length: 0))
-            state.highlightCoordinator.scheduleHighlightIfNeeded()
-            state.textView.invalidateLineHighlight()
-        }
-        controller.updateTab(bonsplitID, title: previous.name, isDirty: false)
-        previewManager.scheduleUpdate(for: bonsplitID, content: newContent, fileURL: fileURL, theme: cssTheme) {
-            [weak self] in self?.previewRevision += 1
+            MainActor.assumeIsolated {
+                self?.tabStore.reconcileTabFromDiskAsync(id: tabID, isFromWatcher: true)
+            }
         }
     }
 
