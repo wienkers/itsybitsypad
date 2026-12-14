@@ -159,11 +159,11 @@ final class TabBarAndHUDRegressionTests: XCTestCase {
         let controller = coordinator.controller
         let configuration = controller.configuration
         XCTAssertFalse(configuration.allowCloseTabs)
-        XCTAssertEqual(configuration.appearance.tabMinWidth, 48)
+        XCTAssertEqual(configuration.appearance.tabMinWidth, 72)
         XCTAssertEqual(configuration.appearance.tabMaxWidth, .infinity)
         XCTAssertEqual(configuration.appearance.tabBarHeight, 34)
-        XCTAssertEqual(configuration.appearance.tabSpacing, 4)
-        XCTAssertEqual(TabBarMetrics.tabHorizontalPadding, 14)
+        XCTAssertEqual(configuration.appearance.tabSpacing, 6)
+        XCTAssertEqual(TabBarMetrics.tabHorizontalPadding, 21)
         XCTAssertEqual(TabBarMetrics.grabWidth, 10)
         XCTAssertEqual(TabBarMetrics.reorderDuration, 0.22)
 
@@ -242,7 +242,7 @@ final class TabBarAndHUDRegressionTests: XCTestCase {
     func testPillsHugFullTitlesWithoutEllipsesAndReserveSameWidthAcrossStates() {
         _ = NSApplication.shared
         var appearance = BonsplitConfiguration.Appearance.default
-        appearance.tabMinWidth = 48
+        appearance.tabMinWidth = 72
         appearance.tabMaxWidth = .infinity
 
         func width(_ title: String, isSelected: Bool = false, isDirty: Bool = false) -> CGFloat {
@@ -259,12 +259,12 @@ final class TabBarAndHUDRegressionTests: XCTestCase {
             return NSHostingView(rootView: view).fittingSize.width
         }
 
-        XCTAssertEqual(width("A"), 48, accuracy: 0.5)
+        XCTAssertEqual(width("A"), 72, accuracy: 0.5)
         let regularWidth = width("A medium tab")
         let longTitle = "2026-12-14-long-air-sea-mesoscale-coupling-notes.md"
         let longWidth = width(longTitle)
         let veryLongWidth = width(String(repeating: "W", count: 100))
-        XCTAssertGreaterThan(regularWidth, 48)
+        XCTAssertGreaterThan(regularWidth, 72)
         XCTAssertGreaterThan(longWidth, 170)
         XCTAssertGreaterThan(veryLongWidth, longWidth)
         XCTAssertEqual(width("A medium tab", isSelected: true), regularWidth, accuracy: 0.5)

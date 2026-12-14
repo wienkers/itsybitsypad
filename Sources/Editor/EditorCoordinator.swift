@@ -90,9 +90,9 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         config.allowCloseTabs = false
         config.newTabPosition = .end
         config.appearance.tabBarHeight = 34
-        config.appearance.tabMinWidth = 48
+        config.appearance.tabMinWidth = 72
         config.appearance.tabMaxWidth = .infinity
-        config.appearance.tabSpacing = 4
+        config.appearance.tabSpacing = 6
 
         controller = BonsplitController(configuration: config)
 

@@ -9,7 +9,7 @@ enum TabBarMetrics {
     // MARK: - Individual Tabs
 
     static let tabHeight: CGFloat = 26
-    static let tabHorizontalPadding: CGFloat = 14
+    static let tabHorizontalPadding: CGFloat = 21
 
     // MARK: - Tab Content
 
