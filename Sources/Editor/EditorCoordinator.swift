@@ -248,7 +248,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     private func propagateCommittedTextChange(_ text: String, tabID: UUID) {
         guard let tabIndex = tabStore.tabs.firstIndex(where: { $0.id == tabID }) else { return }
 
-        let oldName = tabStore.tabs[tabIndex].name
+        let oldTitle = tabStore.tabs[tabIndex].displayTitle
 
         tabStore.updateContent(id: tabID, content: text, knownCharacterEdit: true)
 
@@ -262,8 +262,8 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         }
 
         if let bonsplitID = tabIDMap[tabID] {
-            if tab.name != oldName {
-                controller.updateTab(bonsplitID, title: tab.name, isDirty: false)
+            if tab.displayTitle != oldTitle {
+                controller.updateTab(bonsplitID, title: tab.displayTitle, isDirty: false)
             }
             previewManager.scheduleUpdate(
                 for: bonsplitID,
@@ -444,7 +444,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         tabStore.addNewTab()
         guard let newTab = tabStore.tabs.last else { return }
         if let bonsplitTabID = controller.createTab(
-            title: newTab.name,
+            title: newTab.displayTitle,
             icon: nil,
             isDirty: false
         ) {
@@ -489,7 +489,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
             return
         }
         if let bonsplitTabID = controller.createTab(
-            title: newTab.name,
+            title: newTab.displayTitle,
             icon: nil,
             isDirty: false
         ) {
@@ -520,7 +520,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         let oldURL = tabData(for: bonsplitID)?.fileURL
         if saveAs { tabStore.saveFileAs(id: id) } else { tabStore.saveFile(id: id) }
         guard let tab = tabData(for: bonsplitID) else { return }
-        controller.updateTab(bonsplitID, title: tab.name, isDirty: false)
+        controller.updateTab(bonsplitID, title: tab.displayTitle, isDirty: false)
         if !CanonicalFileIdentity.matches(oldURL, tab.fileURL) {
             if let oldURL { fileWatcher.stop(url: oldURL) }
             if let fileURL = tab.fileURL { startWatching(url: fileURL, tabID: id) }
@@ -547,7 +547,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
         if let diskText = conflict.diskContent {
             let copyTitle = String(
                 localized: "tab.conflict_copy",
-                defaultValue: "\(tab.name) (disk copy)"
+                defaultValue: "\(tab.displayTitle) (disk copy)"
             )
             openScratchComparisonTab(
                 title: copyTitle,
@@ -566,7 +566,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
             let device = version.localizedNameOfSavingComputer ?? fallbackDevice
             let title = String(
                 localized: "tab.icloud_conflict_copy",
-                defaultValue: "\(tab.name) (\(device))"
+                defaultValue: "\(tab.displayTitle) (\(device))"
             )
             openScratchComparisonTab(
                 title: title,
@@ -586,7 +586,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
             languageLocked: true
         )
         if let newBonsplitID = controller.createTab(
-            title: scratch.name,
+            title: scratch.displayTitle,
             icon: nil,
             isDirty: false,
             inPane: pane
@@ -828,7 +828,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
             if controller.allTabIds.isEmpty, let fallbackTab = tabStore.selectedTab ?? tabStore.tabs.first {
                 let targetPane = controller.focusedPaneId ?? controller.allPaneIds.first
                 if let bonsplitTabID = controller.createTab(
-                    title: fallbackTab.name,
+                    title: fallbackTab.displayTitle,
                     icon: nil,
                     isDirty: false,
                     inPane: targetPane
@@ -860,7 +860,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
             tabStore.addNewTab()
             guard let newTab = tabStore.tabs.last else { return }
             if let bonsplitTabID = controller.createTab(
-                title: newTab.name,
+                title: newTab.displayTitle,
                 icon: nil,
                 isDirty: false,
                 inPane: newPane
@@ -1108,7 +1108,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
     func syncTabDirtyStates() {
         for tab in tabStore.tabs {
             guard let bonsplitID = tabIDMap[tab.id] else { continue }
-            controller.updateTab(bonsplitID, title: tab.name, isDirty: false)
+            controller.updateTab(bonsplitID, title: tab.displayTitle, isDirty: false)
         }
     }
 
@@ -1187,7 +1187,7 @@ final class EditorCoordinator: BonsplitDelegate, @unchecked Sendable {
             state.scrollView.reflectScrolledClipView(clipView)
         }
 
-        controller.updateTab(bonsplitID, title: current.name, isDirty: false)
+        controller.updateTab(bonsplitID, title: current.displayTitle, isDirty: false)
         previewManager.scheduleUpdate(for: bonsplitID, content: newContent, fileURL: current.fileURL, theme: cssTheme) {
             [weak self] in self?.previewRevision += 1
         }

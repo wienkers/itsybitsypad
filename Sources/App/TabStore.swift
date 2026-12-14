@@ -42,6 +42,21 @@ struct TabData: Identifiable, Equatable, Sendable {
         self.lastKnownDiskHash = lastKnownDiskHash
         self.lastKnownDiskByteCount = lastKnownDiskByteCount
     }
+
+    var displayTitle: String {
+        Self.strippingMarkdownExtension(from: name)
+    }
+
+    static func strippingMarkdownExtension(from title: String) -> String {
+        guard title.count > 3, title.lowercased().hasSuffix(".md") else {
+            return title
+        }
+        let stem = String(title.dropLast(3))
+        guard !stem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return title
+        }
+        return stem
+    }
 }
 
 extension TabData: Codable {

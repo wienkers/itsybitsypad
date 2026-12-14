@@ -274,6 +274,54 @@ final class TabBarAndHUDRegressionTests: XCTestCase {
     }
 
     @MainActor
+    func testMarkdownExtensionIsHiddenInTabTitlesAcrossOpenRestoreAndSaveAs() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sessionURL = directory.appendingPathComponent("session.json")
+        let mdURL = directory.appendingPathComponent("Daily notes.md")
+        let upperMDURL = directory.appendingPathComponent("ARCHIVE.MD")
+        let txtURL = directory.appendingPathComponent("plain.txt")
+        let saveAsURL = directory.appendingPathComponent("Renamed note.md")
+        try "# Daily".write(to: mdURL, atomically: true, encoding: .utf8)
+        try "# Archive".write(to: upperMDURL, atomically: true, encoding: .utf8)
+        try "plain".write(to: txtURL, atomically: true, encoding: .utf8)
+
+        XCTAssertEqual(TabData.strippingMarkdownExtension(from: "Daily notes.md"), "Daily notes")
+        XCTAssertEqual(TabData.strippingMarkdownExtension(from: "ARCHIVE.MD"), "ARCHIVE")
+        XCTAssertEqual(TabData.strippingMarkdownExtension(from: "my.notes.md"), "my.notes")
+        XCTAssertEqual(TabData.strippingMarkdownExtension(from: ".md"), ".md")
+        XCTAssertEqual(TabData.strippingMarkdownExtension(from: "plain.txt"), "plain.txt")
+
+        let store = TabStore(sessionURL: sessionURL)
+        store.tabs = []
+        let coordinator = EditorCoordinator(tabStore: store)
+        coordinator.openFile(url: mdURL)
+        coordinator.openFile(url: upperMDURL)
+        coordinator.openFile(url: txtURL)
+
+        let pane = try XCTUnwrap(coordinator.controller.focusedPaneId)
+        XCTAssertEqual(coordinator.controller.tabs(inPane: pane).map(\.title), ["Daily notes", "ARCHIVE", "plain.txt"])
+        XCTAssertEqual(store.tabs.map(\.name), ["Daily notes.md", "ARCHIVE.MD", "plain.txt"])
+
+        // Save As onto a `.md` destination also hides `.md` in the tab title while keeping `tab.name`.
+        let txtID = try XCTUnwrap(store.tabs.last?.id)
+        XCTAssertTrue(store.saveFileAs(id: txtID, destinationURL: saveAsURL))
+        coordinator.syncTabDirtyStates()
+        XCTAssertEqual(coordinator.controller.tabs(inPane: pane).map(\.title), ["Daily notes", "ARCHIVE", "Renamed note"])
+        XCTAssertEqual(store.tabs.last?.name, "Renamed note.md")
+
+        // Session restore preserves `.md`-free tab titles.
+        store.saveSession()
+        let restoredStore = TabStore(sessionURL: sessionURL)
+        let restoredCoordinator = EditorCoordinator(tabStore: restoredStore)
+        let restoredPane = try XCTUnwrap(restoredCoordinator.controller.focusedPaneId)
+        XCTAssertEqual(
+            restoredCoordinator.controller.tabs(inPane: restoredPane).map(\.title),
+            ["Daily notes", "ARCHIVE", "Renamed note"]
+        )
+    }
+
+    @MainActor
     func testSilverTabTintIsAchromaticAndTheLightRimHasContrastOnWhite() throws {
         var environment = EnvironmentValues()
         let cases: [(ColorScheme, Float)] = [(.light, 0.15), (.dark, 0.19)]
