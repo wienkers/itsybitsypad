@@ -325,7 +325,7 @@ final class SplitViewController {
         guard !candidates.isEmpty else { return nil }
 
         // Score by overlap (perpendicular axis) and distance
-        let scored: [(PaneID, CGFloat, CGFloat)] = candidates.map { c in
+        let scored: [(paneId: PaneID, overlap: CGFloat, distance: CGFloat)] = candidates.map { c in
             let overlap: CGFloat
             let distance: CGFloat
 
@@ -340,16 +340,17 @@ final class SplitViewController {
                 distance = direction == .up ? (currentBounds.minY - c.bounds.maxY) : (c.bounds.minY - currentBounds.maxY)
             }
 
-            return (c.paneId, overlap, distance)
+            return (c.paneId, overlap, distance <= epsilon ? 0 : distance)
         }
 
-        // Sort: prefer more overlap, then closer distance
-        let sorted = scored.sorted { a, b in
-            if abs(a.1 - b.1) > epsilon { return a.1 > b.1 }
-            return a.2 < b.2
-        }
-
-        return sorted.first?.0
+        // Prefer aligned panes, then the nearest edge, then the greatest overlap.
+        return scored.min { a, b in
+            let aOverlaps = a.overlap > epsilon
+            let bOverlaps = b.overlap > epsilon
+            if aOverlaps != bOverlaps { return aOverlaps }
+            if a.distance != b.distance { return a.distance < b.distance }
+            return a.overlap > b.overlap
+        }?.paneId
     }
 
     /// Create a new tab in the focused pane

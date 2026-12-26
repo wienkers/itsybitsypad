@@ -128,12 +128,13 @@ public final class BonsplitController {
             pane.tabs[tabIndex].isDirty = isDirty
         }
         if let isPinned = isPinned, pane.tabs[tabIndex].isPinned != isPinned {
-            pane.tabs[tabIndex].isPinned = isPinned
             if isPinned {
                 // Move to pinned area, but before non-closable pinned tabs (e.g. Clipboard)
-                let anchorIndex = pane.tabs.lastIndex(where: { $0.isPinned && !$0.isClosable })
+                let anchorIndex = pane.tabs.firstIndex(where: { $0.isPinned && !$0.isClosable })
+                pane.tabs[tabIndex].isPinned = true
                 pane.moveTab(from: tabIndex, to: anchorIndex ?? pane.tabs.count)
             } else {
+                pane.tabs[tabIndex].isPinned = false
                 // Move to just before the first pinned tab
                 let firstPinnedIndex = pane.tabs.firstIndex(where: { $0.isPinned }) ?? pane.tabs.count
                 if tabIndex != firstPinnedIndex {
@@ -497,13 +498,13 @@ public final class BonsplitController {
 
     /// Set divider position for a split node (0.0-1.0)
     /// - Parameters:
-    ///   - position: The new divider position (clamped to 0.1-0.9)
+    ///   - position: The new divider position (clamped to 0.1-0.9). Non-finite values are rejected.
     ///   - splitId: The UUID of the split to update
     ///   - fromExternal: Set to true to suppress outgoing notifications (prevents loops)
     /// - Returns: true if the split was found and updated
     @discardableResult
     public func setDividerPosition(_ position: CGFloat, forSplit splitId: UUID, fromExternal: Bool = false) -> Bool {
-        guard let split = internalController.findSplit(splitId) else { return false }
+        guard position.isFinite, let split = internalController.findSplit(splitId) else { return false }
 
         if fromExternal {
             internalController.isExternalUpdateInProgress = true
@@ -539,10 +540,12 @@ public final class BonsplitController {
             guard shouldNotify else { return }
         }
 
-        // Debounce: skip if less than 50ms since last notification
+        // Throttle active drag updates to 50 ms and deliver settled geometry immediately.
         let now = Date().timeIntervalSince1970
-        let debounceInterval: TimeInterval = 0.05
-        guard now - internalController.lastGeometryNotificationTime >= debounceInterval else { return }
+        let dragNotificationInterval: TimeInterval = 0.05
+        guard !isDragging || now - internalController.lastGeometryNotificationTime >= dragNotificationInterval else {
+            return
+        }
 
         internalController.lastGeometryNotificationTime = now
 

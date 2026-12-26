@@ -9,6 +9,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "Bonsplit", dependencies: [], path: "Sources/Bonsplit"),
+        .testTarget(name: "BonsplitTests", dependencies: ["Bonsplit"]),
     ],
     swiftLanguageModes: [.v5]
 )
